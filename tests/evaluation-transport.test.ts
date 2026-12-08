@@ -6,6 +6,7 @@ import type { TestContext } from 'node:test'
 import {
   createLoopbackTransport, EVALUATION_EMAIL, EVALUATION_PORTS,
   EVALUATION_PROJECT, EVALUATION_REQUEST_TIMEOUT_MS, EVALUATION_UID,
+  EVALUATION_COVERAGE_TIMEOUT_MAX_MS,
   EvaluationSetupError,
 } from '../scripts/evaluation-data-core.mjs'
 
@@ -82,6 +83,69 @@ test('one 3000ms deadline bounds socket assignment, connection, headers and stal
       assert.deepEqual(mock.events.map(event => event.event), ['request-start', 'request-failed'])
     })
   }
+})
+
+test('only an explicitly configured read-only Coverage request gets the bounded longer deadline', async t => {
+  const coverage = { service: 'firestore', method: 'GET', path: `/emulator/v1/projects/${EVALUATION_PROJECT}:ruleCoverage` }
+  await t.test('D0 default Coverage remains 3000ms', async child => {
+    const mock = fixture(child)
+    const pending = mock.transport(coverage)
+    const rejected = assert.rejects(pending, (error: any) => {
+      assert.equal(error.code, 'evaluation/emulator-timeout')
+      assert.equal(error.diagnostic.step, 'firestore-coverage')
+      assert.equal(error.diagnostic.timeoutMs, 3000)
+      return true
+    })
+    child.mock.timers.tick(3000)
+    await rejected
+  })
+  await t.test('benchmark Coverage may finish after 3000ms and is capped at 10000ms', async child => {
+    const mock = fixture(child)
+    assert.equal(EVALUATION_COVERAGE_TIMEOUT_MAX_MS, 10000)
+    const transport = createLoopbackTransport({ coverageTimeoutMs: 10000,
+      onDiagnostic: (event: unknown) => mock.events.push(event) })
+    const slowSuccess = transport(coverage)
+    child.mock.timers.tick(4000)
+    assert.equal(mock.calls[0].outgoing.destroyCount, 0)
+    mock.finish({ report: [] })
+    assert.deepEqual(await slowSuccess, { report: [] })
+    const stalled = transport(coverage)
+    const rejected = assert.rejects(stalled, (error: any) => {
+      assert.equal(error.diagnostic.timeoutMs, 10000)
+      assert.equal(error.code, 'evaluation/emulator-timeout')
+      return true
+    })
+    child.mock.timers.tick(9999)
+    assert.equal(mock.calls[1].outgoing.destroyCount, 0)
+    child.mock.timers.tick(1)
+    await rejected
+    assert.equal(mock.events.filter(event => event.event === 'request-start').every(event => event.timeoutMs === 10000), true)
+  })
+  await t.test('Auth, Hub and ordinary Firestore reads retain 3000ms', async child => {
+    const mock = fixture(child)
+    const transport = createLoopbackTransport({ coverageTimeoutMs: 10000 })
+    for (const request of [ready, { service: 'hub', method: 'GET', path: '/emulators' },
+      { service: 'firestore', method: 'GET', path: `/v1/${collection}?pageSize=1000` }]) {
+      const pending = transport(request)
+      const rejected = assert.rejects(pending, (error: any) => {
+        assert.equal(error.diagnostic.timeoutMs, 3000)
+        assert.notEqual(error.diagnostic.step, 'firestore-coverage')
+        return true
+      })
+      child.mock.timers.tick(3000)
+      await rejected
+    }
+    assert.equal(mock.calls.length, 3)
+  })
+})
+
+test('invalid Coverage budgets are rejected without creating any HTTP request', t => {
+  const mock = fixture(t)
+  for (const coverageTimeoutMs of [2999, 10001, Infinity, NaN, '10000', null]) {
+    assert.throws(() => createLoopbackTransport({ coverageTimeoutMs: coverageTimeoutMs as any }),
+      { code: 'evaluation/invalid-timeout-policy' })
+  }
+  assert.equal(mock.calls.length, 0)
 })
 
 test('partial response activity cannot extend the total deadline or produce late success', async t => {

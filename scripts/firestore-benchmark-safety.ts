@@ -1,4 +1,43 @@
-import { BenchmarkError, SIZES } from './firestore-benchmark-core.ts'
+import { BenchmarkError, SIZES, describeBenchmarkFailure } from './firestore-benchmark-core.ts'
+import type { BenchmarkFailureDetails } from './firestore-benchmark-core.ts'
+
+export const BENCHMARK_COVERAGE_TIMEOUT_MS = 10000
+
+export async function assertBenchmarkPreflight(checkEmulators: () => Promise<unknown>,
+  env: Record<string, string | undefined>): Promise<void> {
+  assertBenchmarkProxySafety(env)
+  try { await checkEmulators() }
+  catch (error) { throw new BenchmarkError('benchmark/preflight-failed', error) }
+}
+
+export type BenchmarkCleanupStage = 'remote-preflight' | 'documents' | 'account'
+  | 'local-signout' | 'local-firestore-terminate' | 'local-app-delete' | 'journal'
+export interface BenchmarkCleanupFailure extends BenchmarkFailureDetails {
+  stage: BenchmarkCleanupStage; errorCode: string
+}
+export interface BenchmarkCleanupAction {
+  stage: BenchmarkCleanupStage; run: () => void | Promise<void>
+}
+
+/** Fail closed remotely; still release every local resource and save diagnostics. */
+export async function collectBenchmarkCleanup(remote: readonly BenchmarkCleanupAction[],
+  local: readonly BenchmarkCleanupAction[], journal: (failures: readonly BenchmarkCleanupFailure[]) => void | Promise<void>) {
+  const failures: BenchmarkCleanupFailure[] = []
+  const capture = (stage: BenchmarkCleanupStage, error: unknown) => {
+    failures.push({ stage, ...describeBenchmarkFailure(error) })
+  }
+  for (const action of remote) {
+    try { await action.run() }
+    catch (error) { capture(action.stage, error); break }
+  }
+  for (const action of local) {
+    try { await action.run() }
+    catch (error) { capture(action.stage, error) }
+  }
+  try { await journal(failures) }
+  catch (error) { capture('journal', error) }
+  return failures
+}
 
 export function benchmarkIdentity(uuid: string, size: number) {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(uuid) || !SIZES.some(value => value === size)) {

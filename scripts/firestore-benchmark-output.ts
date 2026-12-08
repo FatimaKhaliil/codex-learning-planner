@@ -9,9 +9,16 @@ import { join, relative, resolve } from 'node:path'
 import { BenchmarkError } from './firestore-benchmark-core.ts'
 import type { BenchmarkRecord, BenchmarkSummary } from './firestore-benchmark-core.ts'
 
+const diagnosticColumns = [
+  'originalErrorCode', 'diagnosticStep', 'diagnosticEndpoint', 'diagnosticPhase',
+  'diagnosticTimeoutMs', 'diagnosticElapsedMs', 'diagnosticNetworkCode',
+  'diagnosticStatus', 'diagnosticReceivedBytes',
+] as const satisfies readonly (keyof BenchmarkRecord)[]
+const optionalDiagnosticColumns = new Set<string>(diagnosticColumns)
 const rawColumns = [
   'size', 'operation', 'repetition', 'durationMs', 'status', 'attempted',
   'documentsRead', 'pageRequests', 'failureStage', 'errorCode',
+  ...diagnosticColumns,
 ] as const satisfies readonly (keyof BenchmarkRecord)[]
 const summaryColumns = [
   'size', 'operation', 'planned', 'attempted', 'successful', 'failed', 'notRun',
@@ -86,7 +93,9 @@ function csvCell(value: unknown): string {
 
 function pick<T extends object, K extends keyof T>(rows: readonly T[], columns: readonly K[]): Pick<T, K>[] {
   return rows.map(row => Object.fromEntries(columns.map(key => {
-    const value = row[key]
+    // Schema 1 records/fixtures omitted diagnostics. New outputs preserve that
+    // absence explicitly as null, without loading or rewriting an older run.
+    const value = row[key] === undefined && optionalDiagnosticColumns.has(String(key)) ? null : row[key]
     if (typeof value === 'number' && !Number.isFinite(value)) reject()
     if (value !== null && !['string', 'number', 'boolean'].includes(typeof value)) reject()
     return [key, value]
@@ -171,7 +180,7 @@ export function createBenchmarkOutput(root: string, runId: string, metadata: Rec
     initialFile('raw.json', '[]\n')
     initialFile('summary.csv', csv<BenchmarkSummary>([], summaryColumns))
     initialFile('summary.json', '[]\n')
-    initialFile('run.json', JSON.stringify({ schemaVersion: 1, metadata: initialMetadata, state: {}, recordsWritten: 0 }, null, 2) + '\n')
+    initialFile('run.json', JSON.stringify({ schemaVersion: 2, metadata: initialMetadata, state: {}, recordsWritten: 0 }, null, 2) + '\n')
 
     return {
       directory,
@@ -187,7 +196,7 @@ export function createBenchmarkOutput(root: string, runId: string, metadata: Rec
           replaceOwned('raw.csv', csv(raw, rawColumns))
           replaceOwned('summary.json', JSON.stringify(summary, null, 2) + '\n')
           replaceOwned('summary.csv', csv(summary, summaryColumns))
-          replaceOwned('run.json', JSON.stringify({ schemaVersion: 1, metadata: initialMetadata, state,
+          replaceOwned('run.json', JSON.stringify({ schemaVersion: 2, metadata: initialMetadata, state,
             recordsWritten: raw.length, updatedAtUtc: new Date().toISOString() }, null, 2) + '\n')
         } catch { reject() }
       },

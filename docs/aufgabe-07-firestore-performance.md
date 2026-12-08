@@ -1,8 +1,10 @@
 # Aufgabe 07 – Firestore-Reaktionszeiten und datenbezogene Skalierbarkeit
 
-## Stand und Abgrenzung
+## Stand der ursprünglichen Vorbereitung und Abgrenzung
 
 **Vorbereitung eines Messinstruments, keine durchgeführte Messreihe.** Es wurden keine 150 Emulator-Messungen, Testkonten oder wissenschaftlichen Latenzwerte erzeugt. Die nachfolgend genannten Prüfungen betreffen statische Typprüfung und isolierte Tests mit Test-Doubles. Die spätere echte SDK-/Emulatorintegration ist offen. Die bestehenden 19 manuellen Prüfungen und D0-Daten werden nicht verändert.
+
+Dieser Abschnitt beschreibt die ursprüngliche Vorbereitung. Der später von der Entwicklerin gemeldete unvollständige Windows-Lauf und die daraufhin vorgenommene Korrektur werden im Abschnitt „Nachbesserung nach dem ersten Windows-Lauf“ getrennt dokumentiert.
 
 - Repository: `FatimaKhaliil/codex-learning-planner`.
 - Bestehender Remote-Branch: `eval/aufgabe-07-security-codequality-2026-12-08`; nach sauberem Start lokal von `FETCH_HEAD` bereitgestellt.
@@ -182,3 +184,82 @@ Installationsproblem: `npm ci` scheiterte zunächst am nicht schreibbaren Standa
 Neu: `scripts/firestore-benchmark.ts` (CLI/SDK-Adapter), `firestore-benchmark-core.ts` (Messprotokoll/Statistik), `firestore-benchmark-output.ts` (geschützte Ausgabe), `firestore-benchmark-safety.ts` (Identitäts-/Proxyguards), drei zugehörige `tests/firestore-benchmark*.test.ts`, `tsconfig.firestore-benchmark.json` und dieses Dokument.
 
 Bearbeitungszeit dieser Vorbereitung: **08.12.2026, 19:59:51 UTC / 20:59:51 Europe/Berlin bis 20:23:31 UTC / 21:23:31 Europe/Berlin**, somit **23 Minuten 40 Sekunden (1420 Sekunden)**. Dies ist die gemessene verstrichene Interaktionszeit einschließlich Planung, Implementierung, Paketwiederherstellung, statischen Prüfungen, isolierten Tests und Review-/Toolwartezeiten; keine Firestore-Messdauer und keine reine CPU-/Schreibzeit. Parallele Agentenzeiten werden nicht addiert. Abschließende Zeiteintragung und Abschlussbericht folgen anschließend. Frühere Aufgabenzeiten und die 19 manuellen Prüfungen bleiben unverändert.
+
+## Nachbesserung nach dem ersten Windows-Lauf – 08.12.2026
+
+### Anlass und gesicherter Erkenntnisstand
+
+Auslöser ist der manuelle Hinweis der Entwicklerin: Der erste Windows-Lauf enthielt 50 erfolgreiche Messungen bei N=10 und 100 nicht ausgeführte Messungen. Beim N=100-Warmup CREATE wurde `failureStage: preparation` mit `benchmark/preflight-failed` gemeldet, danach `benchmark/cleanup-failed`. Im Journal stand das N=10-Konto auf `removed/success`, das N=100-Konto auf `active/error`. Ein separat erfolgreicher Coverage-Aufruf benötigte laut Entwicklerin 2830 ms bei einer Frist von 3000 ms. Diese Angaben sind **berichtete lokale Beobachtungen**, keine in dieser Cloud nachgemessenen Ergebnisse. Die ursprünglichen Windows-Rohdateien wurden hier weder eingelesen noch verändert.
+
+Korrekturbasis ist der saubere bestehende Evaluationsbranch mit HEAD `6b15e51fc0f405d4a363821e6be5008dbac16b45`. Der Codevergleich belegt einen **Diagnosefehler**: Die Vorprüfung fing jede Ausnahme ab und ersetzte sie ohne Ursache durch `benchmark/preflight-failed`. Die Bereinigung fasste unterschiedliche Ausnahmen zu `benchmark/cleanup-failed` zusammen. Auch die native Auth-Verwaltung unterschied Timeout, Verbindungsfehler und fehlerhafte Antwort nach außen nicht. Damit ging genau der Nachweis verloren, der zur Bestätigung eines Coverage-Timeouts notwendig wäre.
+
+Ein Coverage-Timeout bleibt deshalb eine **plausible Hypothese**, nicht die nachgewiesene Ursache des Windows-Abbruchs. Alternativen sind unter anderem ein anderer HTTP-Endpunkt, eine fehlerhafte Antwort, eine nicht mehr passende Hub-Registrierung oder ein Verbindungsfehler. Aus dem alten Sammelcode lassen sie sich nicht unterscheiden. `active/error` bezeichnet den letzten bekannten Setupzustand und einen fehlgeschlagenen Bereinigungsversuch; es beweist weder, dass das Konto jetzt noch besteht, noch welche Dokumentanzahl zurückblieb.
+
+### Tatsächliche Reihenfolge und Abbruchpfade
+
+| Phase | Tatsächlicher Ablauf | Bedeutung des möglichen Fehlers |
+| --- | --- | --- |
+| Rein lesender Preflight | Proxyguard → Auth-Bereitschaft auf 9099 → Demo-Auth-Konfiguration → Firestore Rules Coverage auf 8081 → Hub-Registrierung auf 4400 | Jeder Fehler bricht ab. Ein HTTP 200 allein genügt weiterhin nicht; die bisherigen Antwort-/Identitätsprüfungen bleiben aktiv. |
+| Konto/SDK | Frische UUID reservieren und journalisieren → Abwesenheit des exakten Kontos prüfen → projektbezogen anlegen → SDK-Login und Token-/App-/Emulatorbindung prüfen | Nur ein nachweislich vorher abwesendes Konto mit tatsächlichem Erstellungsversuch wird als eigener Bereinigungskandidat behandelt. |
+| Vorbereitung eines Warmup-/Messversuchs | `assertSafe()` → komplette Baseline prüfen bzw. herstellen → nochmals `assertSafe()` → erst dann Operation und gegebenenfalls Timer | `preparation` kann vor oder nach der Baselineherstellung scheitern. Daraus folgt keine gesicherte Zahl verbliebener Dokumente. |
+| Warmup-Fehler | Warmup mit Phase und Fehler protokollieren → Szenarioabbruch → Cleanup → restliche Planzeilen `not_run` | Keine erfundenen Operationszeiten. Die ursprüngliche Warmup-Ursache bleibt primär; ein späterer Cleanupfehler ersetzt sie nicht. |
+| Remote-Cleanup | Sicherheitsvorprüfung → ausschließlich Tasks des eigenen Kontos seitenweise entfernen → exaktes Konto prüfen/löschen und Abwesenheit bestätigen | Bei Fehler sofort die Remote-Kette stoppen. Nach fehlgeschlagener Sicherheits- oder Taskbereinigung wird das Konto nicht gelöscht. |
+| Lokales Cleanup | Unabhängig vom Remote-Ergebnis Sign-out, Firestore-Terminierung, App-Freigabe und Journalversuch | Jeder lokale Schritt wird versucht. Mehrere Fehler werden separat aufbewahrt; freigegebene Instanzen werden nicht für blinde Remote-Wiederholungen verwendet. |
+
+Die Taskbereinigung verwendet unverändert das authentifizierte Repository und die bestehenden Rules. Tokenbindung und Sicherheitsprüfungen vor Deletes bleiben erhalten. Die private Kontoreservierung, UID-/E-Mail-Prüfung, feste Demo-Projektkennung und feste IPv4-Loopback-Endpunkte bleiben verbindlich. Es gibt keinen Projektreset, keine Suche nach fremden Konten und keine Bereinigung von D0. `remoteCleanupVerified` wird nur nach vollständig abgeschlossener Remote-Kette auf `true` gesetzt; lokale Ressourcenfehler können trotzdem gesondert `cleanup: error` bewirken.
+
+### Gezielte Korrekturen und sichere Diagnose
+
+- `BenchmarkError` übernimmt nur freigegebene Fehlercodes und gefilterte Diagnosefelder. `originalErrorCode` erhält beispielsweise `evaluation/emulator-timeout`, während der Kontextcode weiterhin `benchmark/preflight-failed` oder `benchmark/cleanup-failed` lautet. Unbekannte Codes werden weiterhin neutralisiert.
+- Freigegebene Felder sind `diagnosticStep`, `diagnosticEndpoint`, `diagnosticPhase`, `diagnosticTimeoutMs`, `diagnosticElapsedMs`, `diagnosticNetworkCode`, `diagnosticStatus` und `diagnosticReceivedBytes`. Schritt und Endpunkt müssen einem festen erlaubten Paar entsprechen; Phasen, Netzwerkcodes und numerische Werte werden begrenzt validiert. Request-/Response-Inhalte, E-Mail, Passwort, Tokens, rohe Ausnahmeinformationen und dynamische Personen-/Taskpfade werden nicht übernommen. Es wird kein rohes `Error.cause` gespeichert.
+- Fehlerdetails bleiben in Warmups, Messzeilen, `runErrors`, nicht ausgeführten Zeilen und separaten Wiederherstellungsfehlern erhalten. Cleanupfehler werden zusätzlich je Konto als `cleanupErrors` mit der Stufe `remote-preflight`, `documents`, `account`, `local-signout`, `local-firestore-terminate`, `local-app-delete` oder `journal` erfasst. Eine verlorene Journal-Schreibbestätigung kann weiterhin die letzte persistierte Sicht begrenzen; ein fehlgeschlagenes Journal wird nicht als Erfolg gewertet.
+- Die Ausgabe neuer Runs verwendet Schema 2 mit zusätzlichen nullable Diagnose-Spalten. Fehlende Angaben sind `null` in JSON bzw. leer in CSV. Es findet **keine Migration und kein erneutes Öffnen alter Runs** statt. Die 150 geplanten Versuche, Reihenfolge, Wiederholungen, Zeitfenster, Baselines, Paginierung und Statistikdefinition bleiben unverändert.
+
+### Begründetes, begrenztes Coverage-Budget
+
+2830 ms entsprechen rund 94,3 % der bisherigen 3000-ms-Frist; es bleiben nur 170 ms Reserve. Für den rein lesenden, ungemessenen Coverage-Endpunkt wird daher **ausschließlich im Benchmark** ein festes Gesamtbudget von **10000 ms** gewählt. Dies ist eine begrenzte Robustheitsentscheidung für lokale Laufzeit-/Lastschwankungen, kein experimentell ermittelter Optimalwert und kein Beweis der ursprünglichen Fehlerursache. Coverage kann von Emulatorzustand und Umfang seiner Antwort abhängen; dieser Einfluss wurde hier nicht gemessen.
+
+Auth, Hub, normale HTTP-Dokumentanfragen und native Auth-Verwaltung behalten **3000 ms**. Der gemeinsam verwendete Transport erhält eine validierte optionale Coverage-Frist zwischen 3000 und 10000 ms; bestehende D0-Aufrufer setzen diese Option nicht und behalten überall ihre unveränderten 3000 ms. Die Deadline begrenzt weiterhin die gesamte Anfrage ab Socketzuweisungsvorbereitung, einschließlich Verbindungsaufbau, Headern und Antwortkörper; Datenhäppchen verlängern sie nicht. Kein Abschalten der Probe, kein Retry und kein Produktionsfallback. Budget und tatsächliche Laufzeit werden diagnostiziert und die Policy steht in neuen Run-Metadaten. Das Budget liegt vollständig außerhalb der gemessenen Repository-Operationen.
+
+### Windows PowerShell: zunächst nur sichere Diagnose
+
+Die laufenden lokalen Demo-Emulatoren mit Auth 9099, Firestore 8081 und Hub 4400 weiterverwenden; D0 und alte Run-Verzeichnisse nicht zurücksetzen. Nach Übernahme der Korrektur auf demselben Branch:
+
+```powershell
+Set-Location C:\Projekte\codex-learning-planner
+git branch --show-current
+.\node_modules\.bin\tsc.cmd --project tsconfig.firestore-benchmark.json --noEmit
+if ($LASTEXITCODE -ne 0) { throw "Benchmark-Typprüfung fehlgeschlagen." }
+node --experimental-strip-types .\scripts\firestore-benchmark.ts --preflight
+if ($LASTEXITCODE -ne 0) { throw "Preflight fehlgeschlagen; sichere Diagnosezeile prüfen. Keine Messreihe starten." }
+```
+
+Der neue `--preflight`-Modus führt nur die vier beschriebenen GET-Prüfungen samt Proxyguard aus. Er gibt Start-/Abschluss-/Fehlerereignisse mit festen Endpunkten und Laufzeiten aus, erstellt keine Konten, verändert keine Aufgaben und erzeugt keine Run-Dateien. Der erfolgreiche Abschluss meldet `preflight-only-no-accounts-no-results`. Bei Timeout sind etwa `originalErrorCode: evaluation/emulator-timeout`, `diagnosticStep: firestore-coverage` sowie Phase/Budget/Laufzeit sichtbar. Ein erfolgreicher isolierter Preflight garantiert keine spätere vollständige Messreihe.
+
+Ein später ausdrücklich gestarteter `--run` erzeugt weiterhin ausschließlich einen neuen Run mit neuen Konten. Er setzt den alten Teillauf nicht fort und bereinigt dessen N=100-Konto nicht automatisch. Die alten 50 Erfolge und 100 `not_run` müssen als unvollständiger Lauf erhalten bleiben; sie dürfen nicht nachträglich mit neuen 100 Versuchen zu einem angeblichen vollständigen Run zusammengefügt werden. Vor einer gezielten Bereinigung eines alten Restkontos sind dessen protokollierte UID, aktueller Bestand und ausschließliche Benchmark-Zugehörigkeit gesondert lokal zu prüfen. Ein pauschaler Emulatorreset ist dafür ungeeignet.
+
+### Verifikation dieser Korrektur und offene Punkte
+
+Die neuen Benchmark-/Transportregressionen sind **isolierte Tests mit Test-Doubles, virtuellen Timern und temporären Testverzeichnissen**. Dazu gehört eine Simulation des berichteten Musters mit 50 abgeschlossenen Zeilen, anschließendem N=100-Warmup-Timeout und unabhängigem Cleanup-Verbindungsfehler. Diese Simulation ist kein Nachweis, dass im tatsächlichen Windows-Lauf dieselbe technische Ursache vorlag. Eine weitere Regression schützt einen künstlichen alten Schema-1-Teillauf gegen Lesen/Ändern durch die neue Ausgabe.
+
+| Prüfung nach der Korrektur | Tatsächlich ausgeführtes Ergebnis | Nachweisgrenze |
+| --- | --- | --- |
+| Vier gezielte Testdateien: Benchmark-Core, Output, Safety, Evaluation-Transport | **59/59 bestanden**, keine Fehler/Skips | Davon 39 Benchmark- und 20 Transport-Testfälle einschließlich Untertests; kein echter Emulator |
+| `npm test` | **124/124 bestanden**, keine Fehler/Skips | Bestehende Unit-/Konfigurationsregressionen einschließlich Auth-, Aufgaben-, Kalender-, Dashboard- und D0-Schutzlogik; keine Auth-/Firestore-Integration |
+| `node_modules/.bin/tsc --project tsconfig.firestore-benchmark.json --noEmit` | Exit 0 | Strenge Benchmark-Typprüfung |
+| `npm run typecheck` | Exit 0 | Anwendungstypprüfung; Anwendung nicht geändert |
+| `node --experimental-strip-types --check scripts/firestore-benchmark.ts` und `node --check scripts/evaluation-data-core.mjs` | Beide Exit 0 | Syntax, keine CLI-Netzwerkausführung |
+| CLI `--plan` | 150 geplante Versuche; READ_ALL weiterhin 1/3/11 Seitenabrufe | Offline, keine Konten/Dateien/Netzwerkanfragen |
+| `git diff --check` und gezielter Datei-/Sicherheitsreview | Erfolgreich | Nur erforderliche Messskript-, Test- und Dokumentationskorrekturen |
+
+Die gezielten Tests lassen sich zusätzlich zur vorhandenen Unit-Test-Suite offline wiederholen:
+
+```powershell
+node --experimental-strip-types --test --test-isolation=none tests/firestore-benchmark.test.ts tests/firestore-benchmark-output.test.ts tests/firestore-benchmark-safety.test.ts tests/evaluation-transport.test.ts
+```
+
+Die echte SDK-/Emulatorintegration dieser Korrektur bleibt lokal zu verifizieren. In dieser Cloud wurde weder `--preflight` gegen reale Emulatoren noch `--run` ausgeführt und kein Emulator gestartet. Insbesondere ist 8081 in der Cloud-Laufzeit für Systemdienste reserviert; es wurde keine alternative Portkonfiguration als gleichwertiger Nachweis verwendet. Es gibt keine neuen Firestore-Latenzwerte, keine Usability-Evaluation und keinen Nachweis produktiver Cloud-Skalierbarkeit.
+
+Geänderte Dateien dieser Korrektur: `scripts/evaluation-data-core.mjs`, `scripts/firestore-benchmark.ts`, `scripts/firestore-benchmark-core.ts`, `scripts/firestore-benchmark-output.ts`, `scripts/firestore-benchmark-safety.ts`, `tests/evaluation-transport.test.ts`, die drei `tests/firestore-benchmark*.test.ts` und dieses Dokument. Keine Änderungen an `src/`, Rules, Paket-/Lockfile, vorhandenen CSV-Nachweisen oder den 19 manuellen Prüfungen. Keine neue Abhängigkeit, kein Merge und kein Deployment.
+
+Separat gemessene Korrekturphase einschließlich Fehleranalyse, Umsetzung, Dokumentation, isolierten Tests, Review und Remote-Leseprüfung: **08.12.2026, 20:47:48–21:01:50 UTC / 21:47:48–22:01:50 Europe/Berlin**, somit **14 Minuten 2 Sekunden (842 Sekunden)** verstrichene Interaktionszeit. Dies ist keine Benchmarkdauer; parallele Agentenzeiten werden nicht addiert. Die anschließende Git-Veröffentlichung und Abschlussverifikation liegen nach diesem Messpunkt und werden im Abschlussbericht gesondert abgegrenzt. Die ursprüngliche Vorbereitungszeit von 23 Minuten 40 Sekunden bleibt unverändert.

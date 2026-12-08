@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   baselineTasks, BenchmarkError, buildPlan, OPERATIONS, REPETITIONS,
-  runBenchmark, safeBenchmarkCode, SIZES, summarize,
+  describeBenchmarkFailure, runBenchmark, safeBenchmarkCode, SIZES, summarize,
 } from '../scripts/firestore-benchmark-core.ts'
 import type {
   BenchmarkEvent, BenchmarkRecord, BenchmarkSession,
@@ -317,4 +317,198 @@ test('session and output failures preserve the plan without exposing messages an
   assert.deepEqual(run.state.closed, [10])
   assert.equal(safeBenchmarkCode(new Error('secret')), 'benchmark/operation-failed')
   assert.equal(safeBenchmarkCode({ code: 'secret-code' }), 'benchmark/operation-failed')
+})
+
+const coverageEndpoint = 'http://127.0.0.1:8081/emulator/v1/projects/demo-learning-planner:ruleCoverage'
+function timeoutCause() {
+  return Object.assign(new Error('private-password-token-email-and-body'), {
+    code: 'evaluation/emulator-timeout',
+    diagnostic: {
+      step: 'firestore-coverage', endpoint: coverageEndpoint, phase: 'reading-response',
+      timeoutMs: 3000, elapsedMs: 3004, networkCode: 'ETIMEDOUT',
+      status: 200, receivedBytes: 6,
+      headers: { authorization: 'private-bearer-token' }, body: 'private-account-body',
+    },
+  })
+}
+
+test('wrapped legacy preflight errors retain only allowlisted source code and flat diagnostic fields', () => {
+  const wrapped = new BenchmarkError('benchmark/preflight-failed', timeoutCause())
+  const failure = describeBenchmarkFailure(wrapped)
+  assert.deepEqual(failure, {
+    errorCode: 'benchmark/preflight-failed', originalErrorCode: 'evaluation/emulator-timeout',
+    diagnosticStep: 'firestore-coverage', diagnosticEndpoint: coverageEndpoint,
+    diagnosticPhase: 'reading-response', diagnosticTimeoutMs: 3000, diagnosticElapsedMs: 3004,
+    diagnosticNetworkCode: 'ETIMEDOUT',
+    diagnosticStatus: 200, diagnosticReceivedBytes: 6,
+  })
+  assert.equal('cause' in wrapped, false)
+  assert.equal(JSON.stringify(wrapped).includes('private-'), false)
+  assert.equal(safeBenchmarkCode(timeoutCause()), 'evaluation/emulator-timeout')
+  assert.equal(safeBenchmarkCode({ code: 'evaluation/invalid-timeout-policy' }), 'evaluation/invalid-timeout-policy')
+  assert.equal(describeBenchmarkFailure(new BenchmarkError('benchmark/preflight-failed', {
+    code: 'evaluation/invalid-timeout-policy',
+  })).originalErrorCode, 'evaluation/invalid-timeout-policy')
+  const snapshot = { stage: 'remote-preflight', ...failure }
+  const cleanup = new BenchmarkError('benchmark/cleanup-failed', snapshot)
+  assert.deepEqual(describeBenchmarkFailure(cleanup), { ...failure, errorCode: 'benchmark/cleanup-failed' })
+  assert.equal(describeBenchmarkFailure(new BenchmarkError('benchmark/preflight-failed', { errorCode: 'evaluation/emulator-unavailable' })).originalErrorCode,
+    'evaluation/emulator-unavailable')
+})
+
+test('diagnostic validation rejects raw paths, queries, external services, unknown codes and nonfinite timing', () => {
+  const secret = 'private-path-email-or-token'
+  for (const diagnostic of [
+    { step: 'firestore-coverage', endpoint: `${coverageEndpoint}?token=${secret}` },
+    { step: 'firestore-coverage', endpoint: 'https://127.0.0.1:8081/emulator/v1/projects/demo-learning-planner:ruleCoverage' },
+    { step: 'firestore-coverage', endpoint: coverageEndpoint.replace('127.0.0.1', 'localhost') },
+    { step: 'auth-ready', endpoint: coverageEndpoint },
+    { step: secret, endpoint: coverageEndpoint },
+    { step: 'tasks-list', endpoint: `http://127.0.0.1:8081/v1/projects/demo-learning-planner/databases/(default)/documents/users/${secret}/tasks` },
+    { step: 'task-delete', endpoint: `http://127.0.0.1:8081/v1/projects/demo-learning-planner/databases/(default)/documents/users/{evaluation-account}/tasks/${secret}` },
+  ]) {
+    const wrapped = new BenchmarkError('benchmark/preflight-failed', {
+      code: 'evaluation/emulator-timeout', diagnostic: { ...diagnostic, phase: 'reading-response', timeoutMs: 3000 },
+    })
+    const failure = describeBenchmarkFailure(wrapped)
+    assert.equal(failure.originalErrorCode, 'evaluation/emulator-timeout')
+    assert.equal(failure.diagnosticEndpoint, undefined)
+    assert.equal(failure.diagnosticStep, undefined)
+    assert.equal(JSON.stringify(failure).includes(secret), false)
+  }
+  const invalidFields = describeBenchmarkFailure(new BenchmarkError('benchmark/preflight-failed', {
+    code: `evaluation/${secret}`,
+    diagnostic: { step: 'firestore-coverage', endpoint: coverageEndpoint, phase: secret,
+      timeoutMs: Infinity, elapsedMs: -1, networkCode: secret },
+  }))
+  assert.equal(invalidFields.originalErrorCode, 'benchmark/preflight-failed')
+  assert.equal(invalidFields.diagnosticPhase, undefined)
+  assert.equal(invalidFields.diagnosticTimeoutMs, undefined)
+  assert.equal(invalidFields.diagnosticElapsedMs, undefined)
+  assert.equal(invalidFields.diagnosticNetworkCode, undefined)
+  assert.equal(JSON.stringify(invalidFields).includes(secret), false)
+  const flat = describeBenchmarkFailure({ errorCode: 'benchmark/cleanup-failed',
+    originalErrorCode: 'evaluation/emulator-timeout', diagnosticStep: 'firestore-coverage',
+    diagnosticEndpoint: coverageEndpoint, diagnosticTimeoutMs: NaN, diagnosticElapsedMs: 86_400_001,
+  })
+  assert.equal(flat.diagnosticTimeoutMs, undefined)
+  assert.equal(flat.diagnosticElapsedMs, undefined)
+  let getterCalled = false
+  const getter = Object.defineProperty({ code: 'evaluation/emulator-timeout' }, 'diagnostic', {
+    get() { getterCalled = true; throw new Error(secret) },
+  })
+  assert.equal(describeBenchmarkFailure(getter).errorCode, 'evaluation/emulator-timeout')
+  assert.equal(getterCalled, false)
+})
+
+test('fixed account-delete diagnostics and network codes survive nested safe cleanup snapshots', () => {
+  const error = new BenchmarkError('benchmark/session-setup-failed', {
+    code: 'evaluation/emulator-unavailable', diagnostic: {
+      step: 'account-delete', endpoint: 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/projects/demo-learning-planner/accounts:delete',
+      phase: 'connecting', timeoutMs: 3000, elapsedMs: 2, networkCode: 'ECONNREFUSED',
+    },
+  })
+  const snapshot = { stage: 'account', ...describeBenchmarkFailure(error) }
+  const wrapped = describeBenchmarkFailure(new BenchmarkError('benchmark/cleanup-failed', snapshot))
+  assert.equal(wrapped.originalErrorCode, 'evaluation/emulator-unavailable')
+  assert.equal(wrapped.diagnosticStep, 'account-delete')
+  assert.equal(wrapped.diagnosticNetworkCode, 'ECONNREFUSED')
+  assert.equal(wrapped.diagnosticElapsedMs, 2)
+})
+
+test('HTTP status and received-byte diagnostics accept bounded integers and survive flat snapshots', () => {
+  const source = {
+    errorCode: 'evaluation/emulator-timeout', diagnosticStep: 'firestore-coverage',
+    diagnosticEndpoint: coverageEndpoint, diagnosticStatus: 200, diagnosticReceivedBytes: 28049,
+  }
+  const wrapped = new BenchmarkError('benchmark/preflight-failed', source)
+  const snapshot = describeBenchmarkFailure(wrapped)
+  assert.equal(snapshot.diagnosticStatus, 200)
+  assert.equal(snapshot.diagnosticReceivedBytes, 28049)
+  const cleanup = describeBenchmarkFailure(new BenchmarkError('benchmark/cleanup-failed', snapshot))
+  assert.equal(cleanup.diagnosticStatus, 200)
+  assert.equal(cleanup.diagnosticReceivedBytes, 28049)
+  const maximum = 8 * 1024 * 1024 + 64 * 1024
+  assert.equal(describeBenchmarkFailure({ ...source, diagnosticReceivedBytes: 0 }).diagnosticReceivedBytes, 0)
+  assert.equal(describeBenchmarkFailure({ ...source, diagnosticReceivedBytes: maximum }).diagnosticReceivedBytes, maximum)
+  for (const status of [null, -1, 0, 99, 600, 200.5, NaN, Infinity, '200']) {
+    assert.equal(describeBenchmarkFailure({ ...source, diagnosticStatus: status }).diagnosticStatus, undefined)
+  }
+  for (const bytes of [null, -1, 0.5, maximum + 1, NaN, Infinity, '64']) {
+    assert.equal(describeBenchmarkFailure({ ...source, diagnosticReceivedBytes: bytes }).diagnosticReceivedBytes, undefined)
+  }
+})
+
+test('a size-100 warmup timeout and separate cleanup failure preserve 50 completed rows without inventing timings', async () => {
+  const run = fixture()
+  run.state.safe = () => {
+    if (run.state.event?.phase === 'warmup' && run.state.event.size === 100) {
+      throw new BenchmarkError('benchmark/preflight-failed', timeoutCause())
+    }
+  }
+  const result = await runBenchmark({ ...run, createSession: async size => {
+    const session = await run.createSession(size)
+    if (size === 100) {
+      const close = session.close
+      session.close = async () => {
+        await close()
+        throw new BenchmarkError('benchmark/cleanup-failed', {
+          errorCode: 'evaluation/emulator-unavailable', diagnosticStep: 'emulator-registry',
+          diagnosticEndpoint: 'http://127.0.0.1:4400/emulators', diagnosticPhase: 'connecting',
+          diagnosticTimeoutMs: 3000, diagnosticElapsedMs: 4, diagnosticNetworkCode: 'ECONNREFUSED',
+        })
+      }
+    }
+    return session
+  } })
+  assert.equal(result.records.length, 150)
+  assert.equal(result.records.filter(record => record.status === 'success').length, 50)
+  assert.ok(result.records.slice(0, 50).every(record => record.size === 10 && record.status === 'success'))
+  const warmup = result.warmups.find(row => row.size === 100)!
+  assert.equal(warmup.status, 'error')
+  assert.equal(warmup.failureStage, 'preparation')
+  assert.equal(warmup.originalErrorCode, 'evaluation/emulator-timeout')
+  assert.equal(warmup.diagnosticEndpoint, coverageEndpoint)
+  assert.equal(warmup.diagnosticStatus, 200)
+  assert.equal(warmup.diagnosticReceivedBytes, 6)
+  const scenario = result.runErrors.find(error => error.size === 100 && error.stage === 'scenario')!
+  const cleanup = result.runErrors.find(error => error.size === 100 && error.stage === 'cleanup')!
+  assert.equal(scenario.errorCode, 'benchmark/preflight-failed')
+  assert.equal(scenario.originalErrorCode, 'evaluation/emulator-timeout')
+  assert.equal(cleanup.errorCode, 'benchmark/cleanup-failed')
+  assert.equal(cleanup.originalErrorCode, 'evaluation/emulator-unavailable')
+  assert.equal(cleanup.diagnosticNetworkCode, 'ECONNREFUSED')
+  assert.ok(result.records.slice(50).every(record => record.status === 'not_run' && !record.attempted &&
+    record.durationMs === null && record.errorCode === 'benchmark/preflight-failed' &&
+    record.originalErrorCode === 'evaluation/emulator-timeout' && record.diagnosticEndpoint === coverageEndpoint))
+  assert.equal(JSON.stringify(result).includes('private-'), false)
+})
+
+test('measured preflight and restoration errors retain independent details without replacing the first failure', async () => {
+  const measured = fixture()
+  measured.state.safe = () => {
+    if (measured.state.event?.phase === 'measurement') throw new BenchmarkError('benchmark/preflight-failed', timeoutCause())
+  }
+  const first = await runBenchmark(measured)
+  assert.equal(first.records[0].failureStage, 'preparation')
+  assert.equal(first.records[0].durationMs, null)
+  assert.equal(first.records[0].originalErrorCode, 'evaluation/emulator-timeout')
+  assert.equal(first.records[0].diagnosticPhase, 'reading-response')
+  const recovery = fixture()
+  let operationFailed = false
+  recovery.state.after = (method, _documents, measuredOperation) => {
+    if (method === 'create' && measuredOperation) {
+      operationFailed = true
+      throw Object.assign(new Error('private-source-message'), { code: 'unavailable' })
+    }
+  }
+  recovery.state.safe = () => { if (operationFailed) throw new BenchmarkError('benchmark/preflight-failed', timeoutCause()) }
+  const second = await runBenchmark(recovery)
+  assert.equal(second.records[0].failureStage, 'operation')
+  assert.equal(second.records[0].originalErrorCode, 'unavailable')
+  const restoration = second.runErrors.find(error => error.stage === 'restoration')!
+  assert.equal(restoration.originalErrorCode, 'evaluation/emulator-timeout')
+  assert.equal(restoration.diagnosticStep, 'firestore-coverage')
+  assert.equal(restoration.diagnosticElapsedMs, 3004)
+  assert.equal(JSON.stringify(second).includes('private-'), false)
 })

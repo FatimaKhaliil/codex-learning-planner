@@ -9,6 +9,7 @@ export const EVALUATION_HOST = '127.0.0.1'
 export const EVALUATION_PORTS = Object.freeze({ auth: 9099, firestore: 8081, hub: 4400 })
 export const TASK_IDS = Object.freeze(['A01', 'A02', 'A03', 'A04', 'A05'])
 export const EVALUATION_REQUEST_TIMEOUT_MS = 3000
+export const EVALUATION_COVERAGE_TIMEOUT_MAX_MS = 10000
 const authBase = `/identitytoolkit.googleapis.com/v1/projects/${EVALUATION_PROJECT}/accounts`
 const database = `projects/${EVALUATION_PROJECT}/databases/(default)`
 const collection = `${database}/documents/users/${EVALUATION_UID}/tasks`
@@ -171,20 +172,26 @@ function diagnosticTarget({ service, method, path }) {
   return { step, method, endpoint: origin + endpoint }
 }
 
-export function createLoopbackTransport({ onDiagnostic } = {}) {
+/** @param {{onDiagnostic?: (event: Record<string, unknown>) => void, coverageTimeoutMs?: number}} [options] */
+export function createLoopbackTransport({ onDiagnostic, coverageTimeoutMs = EVALUATION_REQUEST_TIMEOUT_MS } = {}) {
+  // Only the read-only Coverage endpoint may use a bounded alternate budget.
+  // Existing D0 callers retain the original 3000ms default for every request.
+  requireValue(Number.isInteger(coverageTimeoutMs) && coverageTimeoutMs >= EVALUATION_REQUEST_TIMEOUT_MS &&
+    coverageTimeoutMs <= EVALUATION_COVERAGE_TIMEOUT_MAX_MS, 'evaluation/invalid-timeout-policy')
   let sequence = 0
   return async request => {
     assertRequestScope(request)
     const { service, method, path, body } = request
     const payload = body === undefined ? undefined : JSON.stringify(body)
     const target = diagnosticTarget(request)
+    const timeoutMs = target.step === 'firestore-coverage' ? coverageTimeoutMs : EVALUATION_REQUEST_TIMEOUT_MS
     const requestNumber = ++sequence
     const started = performance.now()
     const report = event => {
       // Diagnostics are observational and cannot change the transport contract.
       try { onDiagnostic?.(Object.freeze(event)) } catch { /* No remote error text. */ }
     }
-    report({ event: 'request-start', request: requestNumber, ...target, timeoutMs: EVALUATION_REQUEST_TIMEOUT_MS })
+    report({ event: 'request-start', request: requestNumber, ...target, timeoutMs })
     return new Promise((resolve, reject) => {
       let outgoing
       let settled = false
@@ -193,7 +200,7 @@ export function createLoopbackTransport({ onDiagnostic } = {}) {
       let status = null
       const diagnostic = () => ({ request: requestNumber, ...target, phase,
         elapsedMs: Math.round(performance.now() - started),
-        timeoutMs: EVALUATION_REQUEST_TIMEOUT_MS, status, receivedBytes })
+        timeoutMs, status, receivedBytes })
       const fail = (code, nativeCode) => {
         if (settled) return
         settled = true
@@ -209,9 +216,9 @@ export function createLoopbackTransport({ onDiagnostic } = {}) {
         outgoing?.destroy?.()
       }
       // ClientRequest.setTimeout is only socket inactivity and does not bound
-      // connection setup or a trickling response. Keep the same 3000ms limit as
-      // one explicit deadline, starting before socket assignment.
-      const deadline = setTimeout(() => fail('evaluation/emulator-timeout'), EVALUATION_REQUEST_TIMEOUT_MS)
+      // connection setup or a trickling response. Use one explicit deadline,
+      // starting before socket assignment; the selected budget is diagnosed.
+      const deadline = setTimeout(() => fail('evaluation/emulator-timeout'), timeoutMs)
       // Native node:http uses neither HTTP(S)_PROXY nor redirects; the host and
       // ports cannot be supplied by environment variables, credentials or flags.
       try {

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
 import {
   existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+import { join, resolve, sep } from 'node:path'
 import test from 'node:test'
 import { createBenchmarkOutput } from '../scripts/firestore-benchmark-output.ts'
 import type { BenchmarkRecord, BenchmarkSummary } from '../scripts/firestore-benchmark-core.ts'
@@ -39,6 +41,11 @@ function summary(): BenchmarkSummary {
 }
 
 const outputError = { code: 'benchmark/output-failed' }
+const absentDiagnostics = {
+  originalErrorCode: null, diagnosticStep: null, diagnosticEndpoint: null,
+  diagnosticPhase: null, diagnosticTimeoutMs: null, diagnosticElapsedMs: null,
+  diagnosticNetworkCode: null, diagnosticStatus: null, diagnosticReceivedBytes: null,
+}
 
 test('output creates a separate ignored run and preserves D0 and existing run files', () => {
   const root = repo()
@@ -72,17 +79,18 @@ test('raw CSV and JSON retain successes, failures, not_run and full precision wi
       failureStage: 'preparation', errorCode: 'benchmark/cancelled' })]
     output.checkpoint(records, [summary()], { warmups: [{ status: 'success' }], runStatus: 'partial' })
     const raw = JSON.parse(readFileSync(join(output.directory, 'raw.json'), 'utf8'))
-    assert.deepEqual(raw, records)
+    assert.deepEqual(raw, records.map(value => ({ ...value, ...absentDiagnostics })))
     const bytes = readFileSync(join(output.directory, 'raw.csv'))
     assert.deepEqual([...bytes.subarray(0, 3)], [239, 187, 191])
     const text = bytes.toString('utf8')
     assert.match(text, /0\.123456789/)
     assert.match(text, /12\.987654321/)
-    assert.match(text, /10;CREATE;3;;not_run;false;;;preparation;benchmark\/cancelled\r\n/)
+    assert.match(text, /10;CREATE;3;;not_run;false;;;preparation;benchmark\/cancelled;;;;;;;;;\r\n/)
     assert.equal(text.includes('\n') && !text.replaceAll('\r\n', '').includes('\n'), true)
     assert.deepEqual(JSON.parse(readFileSync(join(output.directory, 'summary.json'), 'utf8')), [summary()])
     const manifest = JSON.parse(readFileSync(join(output.directory, 'run.json'), 'utf8'))
     assert.equal(manifest.recordsWritten, 3)
+    assert.equal(manifest.schemaVersion, 2)
     assert.equal(manifest.metadata.projectId, 'demo-learning-planner')
     assert.equal(manifest.state.runStatus, 'partial')
     assert.deepEqual(manifest.state.warmups, [{ status: 'success' }])
@@ -90,6 +98,112 @@ test('raw CSV and JSON retain successes, failures, not_run and full precision wi
     assert.equal(raw.length, 3)
     assert.deepEqual(readdirSync(output.directory).sort(), ['raw.csv', 'raw.json', 'run.json', 'summary.csv', 'summary.json'])
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('schema 2 persists flat safe diagnostics in CSV, JSON and cleanup state without raw exception data', () => {
+  const root = repo()
+  try {
+    const output = createBenchmarkOutput(root, runId, { schemaVersion: 2, projectId: 'demo-learning-planner' })
+    const details = {
+      originalErrorCode: 'evaluation/emulator-unavailable', diagnosticStep: 'firestore-coverage',
+      diagnosticEndpoint: 'http://127.0.0.1:8081/emulator/v1/projects/demo-learning-planner:ruleCoverage',
+      diagnosticPhase: 'connecting', diagnosticTimeoutMs: 3000, diagnosticElapsedMs: 12.123456,
+      diagnosticNetworkCode: 'ECONNREFUSED', diagnosticStatus: null, diagnosticReceivedBytes: 0,
+    }
+    const rawExceptionSentinel = 'synthetic-raw-exception-must-not-be-exported'
+    const measured = record({ attempted: false, status: 'error', durationMs: null,
+      failureStage: 'preparation', errorCode: 'benchmark/preflight-failed', ...details })
+    const extraFields = { ...measured, message: rawExceptionSentinel,
+      cause: { message: rawExceptionSentinel }, stack: rawExceptionSentinel }
+    const bodyTimeout = record({ repetition: 2, attempted: false, status: 'error', durationMs: null,
+      failureStage: 'preparation', errorCode: 'benchmark/preflight-failed',
+      ...details, originalErrorCode: 'evaluation/emulator-timeout', diagnosticPhase: 'reading-response',
+      diagnosticElapsedMs: 3005.123456, diagnosticNetworkCode: null, diagnosticStatus: 200, diagnosticReceivedBytes: 6 })
+    output.checkpoint([extraFields, bodyTimeout], [], { cleanupErrors: [{ errorCode: 'benchmark/cleanup-failed', ...details }] })
+    const rawJson = readFileSync(join(output.directory, 'raw.json'), 'utf8')
+    assert.deepEqual(JSON.parse(rawJson), [measured, bodyTimeout])
+    assert.equal(rawJson.includes(rawExceptionSentinel), false)
+    const rawCsv = readFileSync(join(output.directory, 'raw.csv'), 'utf8')
+    assert.match(rawCsv.split('\r\n')[0], /errorCode;originalErrorCode;diagnosticStep;diagnosticEndpoint;diagnosticPhase;diagnosticTimeoutMs;diagnosticElapsedMs;diagnosticNetworkCode;diagnosticStatus;diagnosticReceivedBytes$/)
+    assert.match(rawCsv, /evaluation\/emulator-unavailable;firestore-coverage;http:\/\/127\.0\.0\.1:8081\/emulator\/v1\/projects\/demo-learning-planner:ruleCoverage;connecting;3000;12\.123456;ECONNREFUSED;;0/)
+    assert.match(rawCsv, /evaluation\/emulator-timeout;firestore-coverage;http:\/\/127\.0\.0\.1:8081\/emulator\/v1\/projects\/demo-learning-planner:ruleCoverage;reading-response;3000;3005\.123456;;200;6/)
+    assert.equal(rawCsv.includes(rawExceptionSentinel), false)
+    const manifest = JSON.parse(readFileSync(join(output.directory, 'run.json'), 'utf8'))
+    assert.equal(manifest.schemaVersion, 2)
+    assert.equal(manifest.metadata.schemaVersion, 2)
+    assert.deepEqual(manifest.state.cleanupErrors, [{ errorCode: 'benchmark/cleanup-failed', ...details }])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('absent and undefined optional diagnostics become null while credential-shaped cleanup details are rejected', () => {
+  const root = repo()
+  try {
+    const output = createBenchmarkOutput(root, runId, {})
+    output.checkpoint([record(), record({ repetition: 2, originalErrorCode: undefined,
+      diagnosticStep: undefined, diagnosticEndpoint: undefined, diagnosticPhase: undefined,
+      diagnosticTimeoutMs: undefined, diagnosticElapsedMs: undefined, diagnosticNetworkCode: undefined,
+      diagnosticStatus: undefined, diagnosticReceivedBytes: undefined })], [])
+    const written = readFileSync(join(output.directory, 'raw.json'), 'utf8')
+    assert.deepEqual(JSON.parse(written), [
+      { ...record(), ...absentDiagnostics }, { ...record({ repetition: 2 }), ...absentDiagnostics },
+    ])
+    assert.throws(() => output.checkpoint([], [], {
+      cleanupErrors: [{ nested: { password: 'synthetic-credential-sentinel' } }],
+    }), outputError)
+    assert.equal(readFileSync(join(output.directory, 'raw.json'), 'utf8'), written)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('a new schema 2 run never reads or changes a separate synthetic schema 1 run with 50 successes and 100 not_run', () => {
+  const root = repo()
+  const oldDirectory = join(root, '.evaluation', 'firestore-benchmark', runId)
+  const newRunId = '20261208T210000Z-22222222-2222-4222-8222-222222222222'
+  // This old-run fixture exists only in this test's newly-created temporary
+  // repository. No actual evaluation run or existing user result is inspected.
+  const oldRecords = [10, 100, 500].flatMap(size =>
+    (['CREATE', 'READ_FIRST_PAGE', 'UPDATE', 'DELETE', 'READ_ALL'] as const).flatMap(operation =>
+      Array.from({ length: 10 }, (_, index) => record({ size, operation, repetition: index + 1,
+        status: size === 10 ? 'success' : 'not_run', attempted: size === 10,
+        durationMs: size === 10 ? 1 : null,
+        failureStage: size === 10 ? null : 'preparation',
+        errorCode: size === 10 ? null : 'benchmark/preflight-failed' }))))
+  const originals = new Map<string, Buffer>([
+    ['raw.json', Buffer.from(JSON.stringify(oldRecords) + '\n')],
+    ['raw.csv', Buffer.from('\uFEFFsize;operation;repetition;durationMs;status;attempted;documentsRead;pageRequests;failureStage;errorCode\r\n' +
+      oldRecords.map(row => [row.size, row.operation, row.repetition, row.durationMs, row.status,
+        row.attempted, row.documentsRead, row.pageRequests, row.failureStage, row.errorCode].map(value => value ?? '').join(';')).join('\r\n') + '\r\n')],
+    ['summary.json', Buffer.from('[{"syntheticSchema1Sentinel":true}]\n')],
+    ['summary.csv', Buffer.from('\uFEFFsyntheticSchema1Sentinel\r\ntrue\r\n')],
+    ['run.json', Buffer.from('{"schemaVersion":1,"source":"synthetic-test-fixture"}\n')],
+  ])
+  const originalRead = fs.readFileSync
+  let oldRunReadAttempts = 0
+  try {
+    mkdirSync(oldDirectory, { recursive: true })
+    for (const [name, content] of originals) writeFileSync(join(oldDirectory, name), content)
+    assert.equal(oldRecords.filter(row => row.status === 'success').length, 50)
+    assert.equal(oldRecords.filter(row => row.status === 'not_run').length, 100)
+    fs.readFileSync = ((path: unknown, ...args: unknown[]) => {
+      if (typeof path === 'string' && resolve(path).startsWith(oldDirectory + sep)) {
+        oldRunReadAttempts++
+        throw new Error('The previous run must not be read.')
+      }
+      return Reflect.apply(originalRead, fs, [path, ...args])
+    }) as typeof fs.readFileSync
+    syncBuiltinESMExports()
+    assert.throws(() => createBenchmarkOutput(root, runId, {}), outputError)
+    const output = createBenchmarkOutput(root, newRunId, { schemaVersion: 2 })
+    output.checkpoint([record()], [summary()], { runStatus: 'partial' })
+    assert.equal(oldRunReadAttempts, 0)
+    // Readback below uses the saved original function only for this test's own
+    // synthetic fixture, outside the writer under test.
+    for (const [name, content] of originals) assert.deepEqual(originalRead(join(oldDirectory, name)), content)
+    assert.equal(JSON.parse(originalRead(join(output.directory, 'run.json'), 'utf8')).schemaVersion, 2)
+  } finally {
+    fs.readFileSync = originalRead
+    syncBuiltinESMExports()
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('subsequent checkpoints update only this run and refuse changes to ignore policy', () => {

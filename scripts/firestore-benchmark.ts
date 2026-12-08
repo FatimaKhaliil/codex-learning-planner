@@ -3,6 +3,7 @@ import http from 'node:http'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { performance } from 'node:perf_hooks'
 import { cpus, totalmem, platform, release, arch } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { resolve, join } from 'node:path'
@@ -14,17 +15,18 @@ import type { Firestore } from 'firebase/firestore'
 import { createTaskRepository, TASK_PAGE_SIZE } from '../src/tasks/repository.ts'
 import type { TaskRepository } from '../src/tasks/repository.ts'
 import { expectedEvaluationEnv, assertEvaluationFirebaseOptions, assertEvaluationAuthBinding } from '../config/evaluation-policy.ts'
-import { createEvaluationClient } from './evaluation-data-core.mjs'
-import { BenchmarkError, buildPlan, OPERATIONS, REPETITIONS, SIZES, runBenchmark, safeBenchmarkCode } from './firestore-benchmark-core.ts'
+import { createEvaluationClient, createLoopbackTransport, EVALUATION_REQUEST_TIMEOUT_MS } from './evaluation-data-core.mjs'
+import { BenchmarkError, buildPlan, OPERATIONS, REPETITIONS, SIZES, runBenchmark, safeBenchmarkCode, describeBenchmarkFailure } from './firestore-benchmark-core.ts'
 import type { BenchmarkRecord, BenchmarkSession } from './firestore-benchmark-core.ts'
 import { createBenchmarkOutput } from './firestore-benchmark-output.ts'
-import { assertBenchmarkProxySafety, benchmarkIdentity } from './firestore-benchmark-safety.ts'
+import { assertBenchmarkPreflight, benchmarkIdentity, BENCHMARK_COVERAGE_TIMEOUT_MS, collectBenchmarkCleanup } from './firestore-benchmark-safety.ts'
+import type { BenchmarkCleanupFailure } from './firestore-benchmark-safety.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const PROJECT = 'demo-learning-planner'
 const AUTH = 'http://127.0.0.1:9099'
 const FIRESTORE = 'http://127.0.0.1:8081'
-const preflight = createEvaluationClient()
+const preflight = createEvaluationClient({ transport: createLoopbackTransport({ coverageTimeoutMs: BENCHMARK_COVERAGE_TIMEOUT_MS }) })
 const authBase = `/identitytoolkit.googleapis.com/v1/projects/${PROJECT}/accounts`
 
 interface OwnedAccount {
@@ -32,6 +34,7 @@ interface OwnedAccount {
   state: 'reserved' | 'created' | 'active' | 'removed' | 'uncertain' | 'not-created'
   cleanup: 'pending' | 'success' | 'error'
   absenceConfirmed: boolean; createAttempted: boolean
+  cleanupErrors: BenchmarkCleanupFailure[]; remoteCleanupVerified: boolean
   app?: FirebaseApp; db?: Firestore; close?: () => Promise<void>
 }
 
@@ -48,43 +51,57 @@ async function admin(account: OwnedAccount, action: 'lookup' | 'create' | 'delet
     : action === 'delete' ? { localId: account.uid }
     : { localId: account.uid, email: account.email, password: account.password }
   const payload = JSON.stringify(body)
+  const started = performance.now()
   return new Promise((resolveResponse, reject) => {
     let settled = false
+    let phase = 'waiting-socket'
+    let status: number | null = null
+    let bytes = 0
     let outgoing: http.ClientRequest | undefined
-    const fail = () => {
+    const fail = (code: string, networkCode?: string) => {
       if (settled) return
       settled = true; clearTimeout(timer)
-      reject(new BenchmarkError('benchmark/session-setup-failed'))
+      reject(new BenchmarkError('benchmark/session-setup-failed', { code, diagnostic: {
+        step: `account-${action}`, method: 'POST', endpoint: AUTH + path, phase,
+        timeoutMs: EVALUATION_REQUEST_TIMEOUT_MS, elapsedMs: Math.round(performance.now() - started),
+        status, receivedBytes: bytes, networkCode,
+      } }))
       outgoing?.destroy()
     }
-    const timer = setTimeout(fail, 3000)
+    const timer = setTimeout(() => fail('evaluation/emulator-timeout'), EVALUATION_REQUEST_TIMEOUT_MS)
     try {
       outgoing = http.request({ hostname: '127.0.0.1', family: 4, port: 9099,
         path, method: 'POST', agent: false,
         headers: { Authorization: 'Bearer owner', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
       }, response => {
-        response.on('error', fail)
+        response.on('error', error => fail('evaluation/emulator-unavailable', (error as NodeJS.ErrnoException).code))
         if (settled) { response.destroy(); return }
-        const chunks: Buffer[] = []; let bytes = 0
+        phase = 'reading-response'; status = response.statusCode ?? null
+        const chunks: Buffer[] = []
         response.on('data', (chunk: Buffer) => {
           bytes += chunk.length
-          if (bytes > 1024 * 1024) fail()
+          if (bytes > 1024 * 1024) fail('evaluation/response-too-large')
           else if (!settled) chunks.push(chunk)
         })
-        response.on('aborted', fail)
+        response.on('aborted', () => fail('evaluation/emulator-unavailable'))
         response.on('end', () => {
           if (settled) return
-          if (response.statusCode !== 200) { fail(); return }
+          if (response.statusCode !== 200) { fail('evaluation/emulator-http-error'); return }
           try {
             const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-            if (!value || typeof value !== 'object' || Array.isArray(value)) { fail(); return }
+            if (!value || typeof value !== 'object' || Array.isArray(value)) { fail('evaluation/invalid-emulator-response'); return }
             settled = true; clearTimeout(timer); resolveResponse(value as Record<string, unknown>)
-          } catch { fail() }
+          } catch { fail('evaluation/invalid-emulator-response') }
         })
       })
-      outgoing.on('error', fail)
+      outgoing.on('socket', socket => {
+        if (settled) return
+        phase = socket.connecting ? 'connecting' : 'waiting-headers'
+        socket.once('connect', () => { if (!settled) phase = 'waiting-headers' })
+      })
+      outgoing.on('error', error => fail('evaluation/emulator-unavailable', (error as NodeJS.ErrnoException).code))
       outgoing.end(payload)
-    } catch { fail() }
+    } catch { fail('evaluation/emulator-unavailable') }
   })
 }
 
@@ -99,19 +116,20 @@ async function accountExists(account: OwnedAccount): Promise<boolean> {
   return true
 }
 
-async function assertEnvironment(): Promise<void> {
+async function assertEnvironment(onDiagnostic?: (event: unknown) => void): Promise<void> {
   // No dotenv is loaded. Proxy settings are inspected without printing or
   // changing their values; an unsafe Node SDK proxy path is rejected.
-  assertBenchmarkProxySafety(process.env)
-  try { await preflight.checkEmulators() }
-  catch { throw new BenchmarkError('benchmark/preflight-failed') }
+  const checker = onDiagnostic ? createEvaluationClient({ transport: createLoopbackTransport({
+    coverageTimeoutMs: BENCHMARK_COVERAGE_TIMEOUT_MS, onDiagnostic,
+  }) }) : preflight
+  await assertBenchmarkPreflight(() => checker.checkEmulators(), process.env)
 }
 
 function makeSessionFactory(runUuid: string, accounts: OwnedAccount[], journal: () => void) {
   return async (size: number): Promise<BenchmarkSession> => {
     await assertEnvironment()
     const identity = benchmarkIdentity(runUuid, size)
-    const account: OwnedAccount = { size, ...identity, password: randomBytes(32).toString('base64url'), state: 'reserved', cleanup: 'pending', absenceConfirmed: false, createAttempted: false }
+    const account: OwnedAccount = { size, ...identity, password: randomBytes(32).toString('base64url'), state: 'reserved', cleanup: 'pending', absenceConfirmed: false, createAttempted: false, cleanupErrors: [], remoteCleanupVerified: false }
     // Reserve/journal before creation: a lost response may follow a committed
     // emulator write. The reserved UID can never be D0 or an existing account.
     accounts.push(account); journal()
@@ -131,23 +149,21 @@ function makeSessionFactory(runUuid: string, accounts: OwnedAccount[], journal: 
     }
     const close = async () => {
       if (closed) return
-      let failed = false
-      try {
-        if (!account.absenceConfirmed || !account.createAttempted) {
-          // Collision/lookup failure grants no permission to delete this UID.
-          account.state = 'not-created'
-        } else {
-          await assertEnvironment()
-          if (repository) {
-            assertBinding()
-            // All generated tasks live only under this fresh, owned account.
-            for (let pages = 0; ; pages++) {
-              requireSafe(pages < 100)
-              const page = await repository.list()
-              if (!page.tasks.length) break
-              for (const task of page.tasks) { await assertSafe(); await repository.remove(task.id) }
-            }
+      const owned = account.absenceConfirmed && account.createAttempted
+      if (!owned) account.state = 'not-created'
+      const failures = await collectBenchmarkCleanup(owned ? [
+        { stage: 'remote-preflight', run: assertEnvironment },
+        { stage: 'documents', run: async () => {
+          if (!repository) return
+          assertBinding()
+          for (let pages = 0; ; pages++) {
+            requireSafe(pages < 100)
+            const page = await repository.list()
+            if (!page.tasks.length) break
+            for (const task of page.tasks) { await assertSafe(); await repository.remove(task.id) }
           }
+        } },
+        { stage: 'account', run: async () => {
           if (await accountExists(account)) {
             await assertEnvironment()
             requireSafe(await accountExists(account))
@@ -156,21 +172,25 @@ function makeSessionFactory(runUuid: string, accounts: OwnedAccount[], journal: 
             requireSafe(!await accountExists(account))
             account.state = 'removed'
           } else if (account.state === 'uncertain') {
-            // A lost creation acknowledgement cannot prove no late write occurs.
             throw new BenchmarkError('benchmark/cleanup-failed')
           } else account.state = 'removed'
-        }
-      } catch { failed = true }
-      finally {
-        // Local SDK resources must close even if remote cleanup or output fails.
-        try { if (auth?.currentUser) await signOut(auth) } catch { failed = true }
-        try { if (account.db) await terminate(account.db) } catch { failed = true }
-        try { if (account.app) await deleteApp(account.app) } catch { failed = true }
+          account.remoteCleanupVerified = true
+        } },
+      ] : [], [
+        { stage: 'local-signout', run: async () => { if (auth?.currentUser) await signOut(auth) } },
+        { stage: 'local-firestore-terminate', run: async () => { if (account.db) await terminate(account.db) } },
+        { stage: 'local-app-delete', run: async () => { if (account.app) await deleteApp(account.app) } },
+      ], errors => {
         account.password = ''; closed = true
-        account.cleanup = failed ? 'error' : 'success'
-        try { journal() } catch { failed = true; account.cleanup = 'error' }
-      }
-      if (failed) throw new BenchmarkError('benchmark/cleanup-failed')
+        account.cleanupErrors = [...errors]
+        account.cleanup = errors.length ? 'error' : 'success'
+        journal()
+      })
+      // Include a failed journal itself without overwriting the first error.
+      account.password = ''; closed = true
+      account.cleanupErrors = failures
+      account.cleanup = failures.length ? 'error' : 'success'
+      if (failures.length) throw new BenchmarkError('benchmark/cleanup-failed', failures[0])
     }
     account.close = close
     try {
@@ -232,7 +252,7 @@ function metadata() {
   }
   const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
   return {
-    schemaVersion: 1, startedAtUtc: new Date().toISOString(), projectId: PROJECT,
+    schemaVersion: 2, startedAtUtc: new Date().toISOString(), projectId: PROJECT,
     endpoints: { auth: AUTH, firestore: FIRESTORE, hub: 'http://127.0.0.1:4400' },
     git: { commit: git('rev-parse', 'HEAD'), branch: git('branch', '--show-current'), dirty: !!git('status', '--porcelain') },
     versions: { node: process.version, firebase: installedVersion('firebase'),
@@ -243,7 +263,7 @@ function metadata() {
       'scripts/firestore-benchmark.ts', 'scripts/firestore-benchmark-core.ts', 'scripts/firestore-benchmark-output.ts',
       'scripts/firestore-benchmark-safety.ts', 'config/evaluation-policy.ts', 'scripts/evaluation-data-core.mjs'].map(path => [path, hash(path)])),
     design: { sizes: SIZES, operations: OPERATIONS, repetitions: REPETITIONS, planned: buildPlan().length,
-      pageSize: TASK_PAGE_SIZE,
+      pageSize: TASK_PAGE_SIZE, preflightTimeouts: { coverageMs: BENCHMARK_COVERAGE_TIMEOUT_MS, otherHttpMs: EVALUATION_REQUEST_TIMEOUT_MS, retries: 0 },
       warmupCyclesPerSize: 1, order: 'size ascending; operations in declared order; repetitions ascending',
       clock: 'performance.now()', standardDeviation: 'sample; n-1; successful verified rows only',
       scope: 'Node Firebase SDK repository latency against local emulators; no browser rendering or production capacity claim' },
@@ -256,6 +276,11 @@ async function main() {
     console.log(JSON.stringify({ mode: 'plan-only-no-network-no-files', sizes: SIZES, operations: OPERATIONS,
       repetitions: REPETITIONS, planned: buildPlan().length,
       expectedReadAllPages: { 10: 1, 100: 3, 500: 11 } }, null, 2))
+    return
+  }
+  if (args.length === 1 && args[0] === '--preflight') {
+    await assertEnvironment(event => console.error(JSON.stringify({ scope: 'local-firestore-benchmark-preflight', diagnostic: event })))
+    console.log(JSON.stringify({ mode: 'preflight-only-no-accounts-no-results', status: 'success', coverageTimeoutMs: BENCHMARK_COVERAGE_TIMEOUT_MS, otherHttpTimeoutMs: EVALUATION_REQUEST_TIMEOUT_MS }))
     return
   }
   if (args.length !== 1 || args[0] !== '--run') throw new BenchmarkError('benchmark/unsafe-environment')
@@ -273,7 +298,7 @@ async function main() {
   let stopping = false
   let result: Awaited<ReturnType<typeof runBenchmark>> | undefined
   const state = () => ({ status: stopping ? 'stopping' : 'running',
-    accounts: accounts.map(({ size, uid, state, cleanup }) => ({ size, uid, state, cleanup })), events })
+    accounts: accounts.map(({ size, uid, state, cleanup, cleanupErrors, remoteCleanupVerified }) => ({ size, uid, state, cleanup, cleanupErrors, remoteCleanupVerified })), events })
   const checkpoint = () => output.checkpoint(records, result?.summaries ?? [], state())
   const stop = () => { stopping = true }
   process.on('SIGINT', stop); process.on('SIGTERM', stop)
@@ -305,7 +330,7 @@ async function main() {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(error => {
-    console.error(JSON.stringify({ error: safeBenchmarkCode(error), scope: 'local-firestore-benchmark' }))
+    console.error(JSON.stringify({ error: safeBenchmarkCode(error), ...describeBenchmarkFailure(error), scope: 'local-firestore-benchmark' }))
     process.exitCode = 1
   })
 }

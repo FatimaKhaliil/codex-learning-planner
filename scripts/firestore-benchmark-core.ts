@@ -11,8 +11,19 @@ const createdId = 'benchmark-created'
 
 export type BenchmarkOperation = typeof OPERATIONS[number]
 export type FailureStage = 'preparation' | 'operation' | 'verification' | 'restoration'
+export interface BenchmarkFailureDetails {
+  originalErrorCode?: string | null
+  diagnosticStep?: string | null
+  diagnosticEndpoint?: string | null
+  diagnosticPhase?: string | null
+  diagnosticTimeoutMs?: number | null
+  diagnosticElapsedMs?: number | null
+  diagnosticNetworkCode?: string | null
+  diagnosticStatus?: number | null
+  diagnosticReceivedBytes?: number | null
+}
 export interface BenchmarkPlanItem { size: number; operation: BenchmarkOperation; repetition: number }
-export interface BenchmarkRecord extends BenchmarkPlanItem {
+export interface BenchmarkRecord extends BenchmarkPlanItem, BenchmarkFailureDetails {
   status: 'success' | 'error' | 'not_run'
   attempted: boolean
   durationMs: number | null
@@ -33,8 +44,8 @@ export interface BenchmarkSession {
   assertSafe: () => Promise<void>
   close: () => Promise<void>
 }
-export interface BenchmarkRunError { size: number | null; stage: string; errorCode: string }
-export interface BenchmarkWarmup {
+export interface BenchmarkRunError extends BenchmarkFailureDetails { size: number | null; stage: string; errorCode: string }
+export interface BenchmarkWarmup extends BenchmarkFailureDetails {
   size: number; operation: BenchmarkOperation; status: 'success' | 'error'
   failureStage: FailureStage | null; errorCode: string | null
 }
@@ -63,23 +74,122 @@ const firebaseCodes = new Set([
   'invalid-argument', 'internal', 'unknown', 'auth/network-request-failed',
   'auth/invalid-credential', 'auth/user-not-found', 'auth/email-already-in-use',
 ])
+const evaluationCodes = new Set([
+  'evaluation/account-already-exists-without-local-credentials', 'evaluation/account-collision',
+  'evaluation/account-missing', 'evaluation/account-state-changed',
+  'evaluation/auth-emulator-config-mismatch', 'evaluation/auth-emulator-not-identified',
+  'evaluation/baseline-task-count-mismatch', 'evaluation/baseline-task-mismatch',
+  'evaluation/created-account-mismatch', 'evaluation/date-out-of-range',
+  'evaluation/display-name-not-empty', 'evaluation/duplicate-task-document',
+  'evaluation/emulator-http-error', 'evaluation/emulator-password-unverifiable',
+  'evaluation/emulator-registry-mismatch', 'evaluation/emulator-timeout',
+  'evaluation/emulator-unavailable', 'evaluation/firestore-emulator-not-identified',
+  'evaluation/invalid-account-lookup', 'evaluation/invalid-date',
+  'evaluation/invalid-emulator-response', 'evaluation/invalid-local-account',
+  'evaluation/invalid-timeout-policy',
+  'evaluation/invalid-mode', 'evaluation/invalid-task-document', 'evaluation/invalid-task-list',
+  'evaluation/invalid-task-timestamps', 'evaluation/local-account-password-mismatch',
+  'evaluation/out-of-scope-account', 'evaluation/out-of-scope-document',
+  'evaluation/out-of-scope-request', 'evaluation/out-of-scope-write',
+  'evaluation/repeated-page-token', 'evaluation/response-too-large', 'evaluation/task-list-safety-limit',
+])
+const diagnosticTargets = new Map([
+  ['auth-ready', 'http://127.0.0.1:9099/'],
+  ['auth-config', 'http://127.0.0.1:9099/emulator/v1/projects/demo-learning-planner/config'],
+  ['account-lookup', 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/projects/demo-learning-planner/accounts:lookup'],
+  ['account-create', 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/projects/demo-learning-planner/accounts'],
+  ['account-clear-name', 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/projects/demo-learning-planner/accounts:update'],
+  ['account-delete', 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/projects/demo-learning-planner/accounts:delete'],
+  ['emulator-registry', 'http://127.0.0.1:4400/emulators'],
+  ['firestore-coverage', 'http://127.0.0.1:8081/emulator/v1/projects/demo-learning-planner:ruleCoverage'],
+  ['tasks-list', 'http://127.0.0.1:8081/v1/projects/demo-learning-planner/databases/(default)/documents/users/{evaluation-account}/tasks'],
+  ['task-delete', 'http://127.0.0.1:8081/v1/projects/demo-learning-planner/databases/(default)/documents/users/{evaluation-account}/tasks/{task}'],
+  ['task-create', 'http://127.0.0.1:8081/v1/projects/demo-learning-planner/databases/(default)/documents:commit'],
+])
+const diagnosticPhases = new Set(['waiting-socket', 'connecting', 'waiting-headers', 'reading-response'])
+const diagnosticNetworkCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'EACCES', 'EPERM'])
 
-export class BenchmarkError extends Error {
+/** Read data properties only: diagnostics never execute foreign getters. */
+function ownValue(value: unknown, key: string): unknown {
+  if (!value || typeof value !== 'object') return undefined
+  try { return Object.getOwnPropertyDescriptor(value, key)?.value } catch { return undefined }
+}
+
+function knownCode(value: unknown): value is string {
+  return typeof value === 'string' && (benchmarkCodes.has(value) || evaluationCodes.has(value) ||
+    firebaseCodes.has(value) || (value.startsWith('firebase/') && firebaseCodes.has(value.slice(9))))
+}
+
+function failureDetails(error: unknown): BenchmarkFailureDetails {
+  const details: BenchmarkFailureDetails = {}
+  for (const key of ['originalErrorCode', 'code', 'errorCode']) {
+    const value = ownValue(error, key)
+    if (knownCode(value)) { details.originalErrorCode = value; break }
+  }
+  const diagnostic = ownValue(error, 'diagnostic')
+  const source = diagnostic && typeof diagnostic === 'object' ? diagnostic : error
+  const legacy = source === diagnostic
+  const step = ownValue(source, legacy ? 'step' : 'diagnosticStep')
+  const endpoint = ownValue(source, legacy ? 'endpoint' : 'diagnosticEndpoint')
+  // Validate the pair, not just each independent string. Raw user/task paths,
+  // query strings, other project IDs, hosts, protocols and ports are discarded.
+  if (typeof step !== 'string' || typeof endpoint !== 'string' || diagnosticTargets.get(step) !== endpoint) return details
+  details.diagnosticStep = step
+  details.diagnosticEndpoint = endpoint
+  const phase = ownValue(source, legacy ? 'phase' : 'diagnosticPhase')
+  if (typeof phase === 'string' && diagnosticPhases.has(phase)) details.diagnosticPhase = phase
+  const networkCode = ownValue(source, legacy ? 'networkCode' : 'diagnosticNetworkCode')
+  if (typeof networkCode === 'string' && diagnosticNetworkCodes.has(networkCode)) details.diagnosticNetworkCode = networkCode
+  for (const [rawKey, targetKey] of [
+    ['timeoutMs', 'diagnosticTimeoutMs'], ['elapsedMs', 'diagnosticElapsedMs'],
+  ] as const) {
+    const value = ownValue(source, legacy ? rawKey : targetKey)
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 86_400_000) details[targetKey] = value
+  }
+  const status = ownValue(source, legacy ? 'status' : 'diagnosticStatus')
+  if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599) details.diagnosticStatus = status
+  const receivedBytes = ownValue(source, legacy ? 'receivedBytes' : 'diagnosticReceivedBytes')
+  // The shared transport stops at 8 MiB. Allow one final 64-KiB HTTP chunk
+  // crossing that limit, while rejecting unbounded or fractional metadata.
+  if (typeof receivedBytes === 'number' && Number.isInteger(receivedBytes) &&
+    receivedBytes >= 0 && receivedBytes <= 8 * 1024 * 1024 + 64 * 1024) details.diagnosticReceivedBytes = receivedBytes
+  return details
+}
+
+export class BenchmarkError extends Error implements BenchmarkFailureDetails {
   code: string
-  constructor(code: string) {
-    const safe = benchmarkCodes.has(code) ? code : 'benchmark/operation-failed'
+  originalErrorCode?: string | null
+  diagnosticStep?: string | null
+  diagnosticEndpoint?: string | null
+  diagnosticPhase?: string | null
+  diagnosticTimeoutMs?: number | null
+  diagnosticElapsedMs?: number | null
+  diagnosticNetworkCode?: string | null
+  diagnosticStatus?: number | null
+  diagnosticReceivedBytes?: number | null
+  constructor(code: string, cause?: unknown) {
+    const safe = knownCode(code) ? code : 'benchmark/operation-failed'
     super(safe)
     this.name = 'BenchmarkError'
     this.code = safe
+    // Deliberately do not retain Error.cause: it can contain credentials,
+    // payloads, native messages or personal filesystem/account information.
+    Object.assign(this, failureDetails(cause))
   }
 }
 
 /** No exception messages, causes, account identifiers or request payloads escape. */
 export function safeBenchmarkCode(error: unknown): string {
-  const code = error && typeof error === 'object' && 'code' in error ? error.code : null
-  if (typeof code === 'string' && benchmarkCodes.has(code)) return code
-  if (typeof code === 'string' && firebaseCodes.has(code)) return `firebase/${code}`
+  for (const key of ['code', 'errorCode']) {
+    const code = ownValue(error, key)
+    if (!knownCode(code)) continue
+    return firebaseCodes.has(code) ? `firebase/${code}` : code
+  }
   return 'benchmark/operation-failed'
+}
+
+export function describeBenchmarkFailure(error: unknown): { errorCode: string } & BenchmarkFailureDetails {
+  return { errorCode: safeBenchmarkCode(error), ...failureDetails(error) }
 }
 
 function requireCondition(condition: unknown, code: string): asserts condition {
@@ -182,11 +292,11 @@ async function ensureBaseline(repository: TaskRepository, baseline: Task[], shou
   assertTasks(changed ? await currentTasks(repository) : current, baseline)
 }
 
-interface TrialResult {
+interface TrialResult extends BenchmarkFailureDetails {
   status: 'success' | 'error'; attempted: boolean; durationMs: number | null
   documentsRead: number | null; pageRequests: number | null
   failureStage: FailureStage | null; errorCode: string | null; fatal: boolean
-  restorationFailure: string | null
+  restorationFailure: ({ errorCode: string } & BenchmarkFailureDetails) | null
 }
 
 async function trial(session: BenchmarkSession, baseline: Task[], operation: BenchmarkOperation,
@@ -252,11 +362,12 @@ async function trial(session: BenchmarkSession, baseline: Task[], operation: Ben
       : operation === 'UPDATE' ? [updated, ...baseline.slice(1)] : baseline
     assertTasks(await currentTasks(repository), expected)
   } catch (error) {
-    result.status = 'error'; result.failureStage = stage; result.errorCode = safeBenchmarkCode(error)
+    result.status = 'error'; result.failureStage = stage
+    Object.assign(result, describeBenchmarkFailure(error))
     result.fatal = stage === 'preparation' || [
       'benchmark/cancelled', 'benchmark/invalid-clock', 'benchmark/unsafe-environment',
       'benchmark/namespace-mismatch', 'benchmark/preflight-failed',
-    ].includes(result.errorCode)
+    ].includes(result.errorCode ?? '')
   }
   // No race/timeout abandons a still-running SDK promise. Restoration starts
   // only after it has settled. Unsafe preparation failures never trigger writes.
@@ -266,11 +377,12 @@ async function trial(session: BenchmarkSession, baseline: Task[], operation: Ben
       await session.assertSafe()
       await ensureBaseline(repository, baseline, shouldStop)
     } catch (error) {
-      result.restorationFailure = safeBenchmarkCode(error)
+      result.restorationFailure = describeBenchmarkFailure(error)
       // Preserve the original operation/verification failure if recovery also
       // fails; report recovery separately instead of masking the first error.
       if (result.status === 'success') {
-        result.status = 'error'; result.failureStage = stage; result.errorCode = result.restorationFailure
+        result.status = 'error'; result.failureStage = stage
+        Object.assign(result, result.restorationFailure)
       }
       result.fatal = true
     }
@@ -308,7 +420,7 @@ export async function runBenchmark({ createSession, onRecord, onEvent, shouldSto
   const records: BenchmarkRecord[] = []
   const warmups: BenchmarkWarmup[] = []
   const runErrors: BenchmarkRunError[] = []
-  let abortCode: string | null = null
+  let abortFailure: ({ errorCode: string } & BenchmarkFailureDetails) | null = null
   let outputFailed = false
   const emit = async (record: BenchmarkRecord) => {
     records.push(record)
@@ -320,7 +432,7 @@ export async function runBenchmark({ createSession, onRecord, onEvent, shouldSto
     }
   }
   for (const size of SIZES) {
-    if (abortCode) break
+    if (abortFailure) break
     let session: BenchmarkSession | null = null
     try {
       stopped(shouldStop)
@@ -332,9 +444,10 @@ export async function runBenchmark({ createSession, onRecord, onEvent, shouldSto
       for (const operation of OPERATIONS) {
         await onEvent?.({ phase: 'warmup', size, operation })
         const result = await trial(session, baseline, operation, false, now, shouldStop)
-        warmups.push({ size, operation, status: result.status, failureStage: result.failureStage, errorCode: result.errorCode })
-        if (result.restorationFailure) runErrors.push({ size, stage: 'restoration', errorCode: result.restorationFailure })
-        if (result.status !== 'success') throw new BenchmarkError(result.errorCode ?? 'benchmark/operation-failed')
+        warmups.push({ size, operation, status: result.status, failureStage: result.failureStage,
+          errorCode: result.errorCode, ...failureDetails(result) })
+        if (result.restorationFailure) runErrors.push({ size, stage: 'restoration', ...result.restorationFailure })
+        if (result.status !== 'success') throw new BenchmarkError(result.errorCode ?? 'benchmark/operation-failed', result)
       }
       for (const operation of OPERATIONS) {
         for (let repetition = 1; repetition <= REPETITIONS; repetition++) {
@@ -342,25 +455,28 @@ export async function runBenchmark({ createSession, onRecord, onEvent, shouldSto
           await onEvent?.({ phase: 'measurement', size, operation, repetition })
           const result = await trial(session, baseline, operation, true, now, shouldStop)
           const { fatal, restorationFailure, ...record } = result
-          if (restorationFailure) runErrors.push({ size, stage: 'restoration', errorCode: restorationFailure })
+          if (restorationFailure) runErrors.push({ size, stage: 'restoration', ...restorationFailure })
           await emit({ size, operation, repetition, ...record })
-          if (fatal) throw new BenchmarkError(result.errorCode ?? 'benchmark/operation-failed')
+          if (fatal) throw new BenchmarkError(result.errorCode ?? 'benchmark/operation-failed', result)
         }
       }
     } catch (error) {
-      abortCode = safeBenchmarkCode(error)
-      runErrors.push({ size, stage: outputFailed ? 'output' : session ? 'scenario' : 'session-setup', errorCode: abortCode })
+      const failure = describeBenchmarkFailure(error)
+      abortFailure ??= failure
+      runErrors.push({ size, stage: outputFailed ? 'output' : session ? 'scenario' : 'session-setup', ...failure })
     } finally {
       if (session) {
         try { await onEvent?.({ phase: 'cleanup', size }) }
-        catch {
-          abortCode = 'benchmark/output-failed'
-          runErrors.push({ size, stage: 'output', errorCode: abortCode })
+        catch (error) {
+          const failure = describeBenchmarkFailure(new BenchmarkError('benchmark/output-failed', error))
+          abortFailure ??= failure
+          runErrors.push({ size, stage: 'output', ...failure })
         }
         try { await session.close() }
         catch (error) {
-          abortCode = safeBenchmarkCode(error)
-          runErrors.push({ size, stage: 'cleanup', errorCode: abortCode })
+          const failure = describeBenchmarkFailure(error)
+          abortFailure ??= failure
+          runErrors.push({ size, stage: 'cleanup', ...failure })
         }
       }
     }
@@ -371,7 +487,7 @@ export async function runBenchmark({ createSession, onRecord, onEvent, shouldSto
     try {
       await emit({ ...item, status: 'not_run', attempted: false, durationMs: null,
         documentsRead: null, pageRequests: null, failureStage: null,
-        errorCode: abortCode ?? 'benchmark/cancelled' })
+        ...(abortFailure ?? { errorCode: 'benchmark/cancelled' }) })
     } catch {
       runErrors.push({ size: item.size, stage: 'output', errorCode: 'benchmark/output-failed' })
     }
