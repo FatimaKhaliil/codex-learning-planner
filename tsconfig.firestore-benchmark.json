@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "allowJs": true,
+    "checkJs": false
+  },
+  "include": [
+    "scripts/firestore-benchmark*.ts",
+    "tests/firestore-benchmark*.test.ts"
+  ]
+}
