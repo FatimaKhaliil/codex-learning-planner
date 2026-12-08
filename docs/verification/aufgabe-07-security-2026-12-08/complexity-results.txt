@@ -1,0 +1,19 @@
+Analyzed files: 28
+Measured functions: 215
+Maximum CC: 45
+Average CC: 2.95
+Functions with CC > 10: 12
+┌─────────┬─────────────────────────────────┬──────┬────────────────────────────┬────┐
+│ (index) │ file                            │ line │ name                       │ cc │
+├─────────┼─────────────────────────────────┼──────┼────────────────────────────┼────┤
+│ 0       │ 'src/tasks/TaskWorkspace.tsx'   │ 19   │ 'TaskWorkspace'            │ 45 │
+│ 1       │ 'src/profile/ProfileView.tsx'   │ 25   │ 'ProfileView'              │ 27 │
+│ 2       │ 'src/calendar/CalendarView.tsx' │ 22   │ 'CalendarView'             │ 19 │
+│ 3       │ 'src/auth/firebaseAuth.ts'      │ 6    │ 'initializeAuthentication' │ 18 │
+│ 4       │ 'src/profile/ProfileView.tsx'   │ 50   │ 'saveName'                 │ 17 │
+│ 5       │ 'src/App.tsx'                   │ 50   │ 'AuthForm'                 │ 16 │
+│ 6       │ 'src/tasks/firebaseTasks.ts'    │ 6    │ 'initialize'               │ 15 │
+│ 7       │ 'src/calendar/CalendarView.tsx' │ 74   │ 'ArrowFunction'            │ 13 │
+│ 8       │ 'src/App.tsx'                   │ 99   │ 'passwordField'            │ 12 │
+│ 9       │ 'src/auth/validation.ts'        │ 15   │ 'validateAuthForm'         │ 12 │
+└─────────┴─────────────────────────────────┴──────┴────────────────────────────┴────┘
