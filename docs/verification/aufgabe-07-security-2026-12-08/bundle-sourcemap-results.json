@@ -1,0 +1,36 @@
+{
+  "date": "2026-12-08",
+  "method": "vite build --sourcemap",
+  "targets": [
+    "@grpc/grpc-js",
+    "websocket-driver",
+    "faye-websocket",
+    "@firebase/database",
+    "@firebase/firestore"
+  ],
+  "results": [
+    {
+      "file": "DashboardView-ilnyRxOd.js.map",
+      "sourceCount": 2,
+      "matches": []
+    },
+    {
+      "file": "ProfileView-DFjQw3zB.js.map",
+      "sourceCount": 2,
+      "matches": []
+    },
+    {
+      "file": "TasksPanel-CQSLLcKR.js.map",
+      "sourceCount": 23,
+      "matches": [
+        "../../node_modules/@firebase/firestore/dist/common-D9UYuXJO.esm.js",
+        "../../node_modules/@firebase/firestore/dist/index.esm.js"
+      ]
+    },
+    {
+      "file": "index-aZqwc6gw.js.map",
+      "sourceCount": 28,
+      "matches": []
+    }
+  ]
+}

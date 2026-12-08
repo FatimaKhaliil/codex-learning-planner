@@ -1,0 +1,119 @@
+✔ all forms require a valid email address (1.8618ms)
+✔ login requires a password without imposing the registration minimum (0.9339ms)
+✔ registration enforces six characters and an exact confirmation (0.1621ms)
+✔ password whitespace is preserved when checking confirmation (0.1065ms)
+✔ password reset validates only the email address (0.0955ms)
+✔ invalid login errors do not disclose whether an account exists (0.1542ms)
+✔ known Firebase errors have understandable German messages (0.2227ms)
+✔ unknown errors use a safe fallback without exposing server details (0.1421ms)
+✔ Monday-first grid includes adjacent dates and complete weeks for Figma October 2026 (0.5385ms)
+✔ 28/35/42-cell grids and Gregorian leap years are calculated correctly (0.3025ms)
+✔ month navigation crosses year boundaries without modifying its input (0.2182ms)
+✔ date keys validate strict calendar dates without interpreting timezone instants (1.3315ms)
+✔ invalid months/offsets fail explicitly and year-edge padding cannot produce selectable invalid task dates (0.6712ms)
+✔ day/month selection and indexing include tasks beyond the first 50 without mutating records (0.7681ms)
+✔ calendar keys and dueDate grouping remain correct in UTC+14 and UTC-8 (0.5ms)
+✔ dashboard metrics distinguish status distribution and progress for empty/all-done collections (0.3804ms)
+✔ dashboard calculations include all 54 tasks including records after the first cursor page (1.5087ms)
+✔ dashboard calculations remain complete for 1000 synthetic tasks (5.5443ms)
+✔ upcoming tasks sort dates, retain overdue tasks, exclude completed tasks and use locale-independent ID ties (0.2106ms)
+✔ missing/invalid due dates follow valid dates and are ordered by ID without mutating frozen input (0.2695ms)
+✔ invalid upcoming limits fail explicitly rather than hiding data unpredictably (0.1752ms)
+✔ display names require content after trimming Unicode whitespace (0.284ms)
+✔ display names accept exactly 100 Unicode codepoints after trimming (0.1486ms)
+✔ legitimate names preserve accents, scripts, punctuation and inner spacing (0.108ms)
+✔ normalization rejects invalid names with a stable application error code (0.1821ms)
+✔ identity initials use the first two words and German uppercase (0.2655ms)
+✔ identity initials fall back to the first complete email codepoint and then K (0.1334ms)
+✔ CLI accepts diagnose before or after date and reports only safe local stage metadata (457.8567ms)
+✔ CLI rejects repeated or unknown diagnostic arguments without reflecting their values (864.892ms)
+✔ CLI remains quiet without diagnose and never includes an invalid date value (218.571ms)
+✔ evaluation policy accepts only the complete fixed demo configuration and development use (1.4738ms)
+✔ evaluation init creates private dummy configuration without overwriting files or following symlinks (4.2932ms)
+✔ evaluation rejects Auth instances bound to another app, emulator endpoint or options (0.5194ms)
+✔ evaluation HMR task cache requires a live matching app, mode, endpoint and verified metadata (0.5375ms)
+▶ actual Vite evaluation resolution isolates root env files, exposes only allowlisted values, and fails closed
+  ✔ build and preview are rejected before reading any evaluation file (180.114ms)
+  ✔ missing configuration rejects server startup (23.2219ms)
+  ✔ root fake production config is unread and unknown shell values are not exposed (62.1256ms)
+  ✔ conflicting exact and prefix-suffixed shell keys reject without echoing their values (30.0858ms)
+  ✔ wrong file values and additional isolated env files are rejected (27.0691ms)
+  ✔ production NODE_ENV is rejected even with otherwise valid isolated configuration (14.3634ms)
+  ﹣ Vite refuses linked evaluation directories and config files (0.0926ms) # SKIP
+✔ actual Vite evaluation resolution isolates root env files, exposes only allowlisted values, and fails closed (341.509ms)
+✔ D0 has the exact five planned records, stable IDs and status counts (0.648ms)
+✔ Berlin setup dates and calendar arithmetic handle UTC midnight, DST, leap days and year change (5.9276ms)
+✔ credentials are accepted only for the fixed project, UID, email and a nontrivial random password (0.4671ms)
+✔ isolated seed creates exactly the scoped account and D0 with a fresh safety preflight before each write (3.3211ms)
+✔ isolated reset removes extra tasks only from the fixed account, restores five tasks and unsets displayName (1.7672ms)
+✔ verify and a repeated valid seed are read-only; a changed seed is not silently overwritten (1.6972ms)
+✔ Firestore absence, failed emulator identification and collisions block before any Auth write (1.138ms)
+✔ existing account credentials are checked without login and mismatches never cause writes or secret output (1.7901ms)
+✔ reset processes more than 50 account tasks across pages instead of leaving extra records behind (8.4067ms)
+✔ losing Firestore readiness after a write prevents the next mutation (0.5139ms)
+✔ reset missing account and seed with unowned local credentials refuse to modify data (0.4461ms)
+✔ pagination verifies the full baseline and rejects unexpected document scopes and fields (0.8147ms)
+✔ transport rejects non-loopback destinations, global deletes and foreign project/UID paths without HTTP (0.6828ms)
+✔ native HTTP transport fixes IPv4/ports, never follows redirects, and suppresses remote secrets (0.944ms)
+▶ one 3000ms deadline bounds socket assignment, connection, headers and stalled response bodies
+  ✔ waiting-socket (2.0392ms)
+  ✔ connecting (0.3146ms)
+  ✔ waiting-headers (0.3609ms)
+  ✔ reading-response (0.3021ms)
+✔ one 3000ms deadline bounds socket assignment, connection, headers and stalled response bodies (3.6255ms)
+✔ partial response activity cannot extend the total deadline or produce late success (0.4154ms)
+✔ completed and failed requests cancel their deadline and emit exactly one terminal event (0.561ms)
+✔ synchronous destroy errors cannot replace a timeout or cause duplicate failure diagnostics (0.4026ms)
+▶ aborted or incomplete response close fails promptly and never leaves a live deadline
+  ✔ aborted (0.3832ms)
+  ✔ close (0.3513ms)
+✔ aborted or incomplete response close fails promptly and never leaves a live deadline (1.0632ms)
+✔ diagnostics redact request bodies, task IDs, page tokens, response data and native error text (0.7175ms)
+✔ POST framing retains exact UTF-8 byte length and payload while exposing no task contents (0.3586ms)
+✔ allowed request types retain fixed IPv4 endpoints and correlate safe operation templates (0.6401ms)
+✔ a failing diagnostic renderer cannot change success or failure semantics (0.4095ms)
+✔ required fields, default status and optional values (0.2277ms)
+✔ calendar dates are timezone independent, leap years and impossible dates rejected (0.1307ms)
+✔ all statuses are valid and unknown statuses rejected (0.1643ms)
+✔ field size limits protect Firestore writes; optional fields are trimmed (0.1456ms)
+✔ safe actionable Firestore errors do not expose backend details (0.1505ms)
+✔ loads every cursor page before publishing the complete collection (0.6344ms)
+✔ status filters combine with search and do not alter global progress (0.2411ms)
+✔ page errors fail the collection load instead of exposing incomplete totals (0.1767ms)
+✔ repeated cursors are rejected; cancelled loads stop requesting pages (0.1774ms)
+ℹ tests 80
+ℹ suites 0
+ℹ pass 79
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 1
+ℹ todo 0
+ℹ duration_ms 2223.7454
+ℹ start of coverage report
+ℹ ---------------------------------------------------------------------------
+ℹ file                       | line % | branch % | funcs % | uncovered lines
+ℹ ---------------------------------------------------------------------------
+ℹ config                     |        |          |         | 
+ℹ  evaluation-policy.ts      | 100.00 |   100.00 |  100.00 | 
+ℹ scripts                    |        |          |         | 
+ℹ  evaluation-data-core.mjs  |  99.24 |    95.17 |   95.56 | 354-356
+ℹ  evaluation-data.mjs       |  70.71 |    47.06 |   90.00 | 47-59 104-131
+ℹ  evaluation-init.mjs       |  74.29 |    61.54 |  100.00 | 22 28-35
+ℹ src                        |        |          |         | 
+ℹ  auth                      |        |          |         | 
+ℹ   displayName.ts           | 100.00 |   100.00 |  100.00 | 
+ℹ   errors.ts                | 100.00 |   100.00 |  100.00 | 
+ℹ   validation.ts            | 100.00 |   100.00 |  100.00 | 
+ℹ  calendar                  |        |          |         | 
+ℹ   model.ts                 | 100.00 |   100.00 |  100.00 | 
+ℹ  dashboard                 |        |          |         | 
+ℹ   model.ts                 | 100.00 |   100.00 |  100.00 | 
+ℹ  layout                    |        |          |         | 
+ℹ   identity.ts              | 100.00 |   100.00 |  100.00 | 
+ℹ  tasks                     |        |          |         | 
+ℹ   model.ts                 | 100.00 |   100.00 |  100.00 | 
+ℹ   queries.ts               | 100.00 |    96.00 |  100.00 | 
+ℹ ---------------------------------------------------------------------------
+ℹ all files                  |  94.58 |    93.19 |   97.22 | 
+ℹ ---------------------------------------------------------------------------
+ℹ end of coverage report
