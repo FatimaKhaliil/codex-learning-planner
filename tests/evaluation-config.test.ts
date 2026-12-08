@@ -148,7 +148,7 @@ test('actual Vite evaluation resolution isolates root env files, exposes only al
       process.env.VITE_UNRELATED_SECRET = 'fake-shell-secret-sentinel'
       const config = await getConfig()
       assert.equal(rootEnvRead, false)
-      assert.equal(config.envDir, join(root, '.evaluation'))
+      assert.equal(resolve(config.envDir), resolve(join(root, '.evaluation')))
       assert.deepEqual(config.envPrefix, [])
       assert.equal(config.server.host, '127.0.0.1')
       assert.equal(config.server.port, 5187)
