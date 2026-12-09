@@ -1,5 +1,5 @@
 import http from 'node:http'
-import { timingSafeEqual } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 
 export const EVALUATION_PROJECT = 'demo-learning-planner'
@@ -10,11 +10,29 @@ export const EVALUATION_PORTS = Object.freeze({ auth: 9099, firestore: 8081, hub
 export const TASK_IDS = Object.freeze(['A01', 'A02', 'A03', 'A04', 'A05'])
 export const EVALUATION_REQUEST_TIMEOUT_MS = 3000
 export const EVALUATION_COVERAGE_TIMEOUT_MAX_MS = 10000
+export const EVALUATION_RESPONSE_LIMIT_BYTES = 8 * 1024 * 1024
+export const EVALUATION_IDENTITY_RESPONSE_LIMIT_BYTES = 64 * 1024
 const authBase = `/identitytoolkit.googleapis.com/v1/projects/${EVALUATION_PROJECT}/accounts`
 const database = `projects/${EVALUATION_PROJECT}/databases/(default)`
 const collection = `${database}/documents/users/${EVALUATION_UID}/tasks`
 const authConfig = `/emulator/v1/projects/${EVALUATION_PROJECT}/config`
 const coveragePath = `/emulator/v1/projects/${EVALUATION_PROJECT}:ruleCoverage`
+const identityPathBase = `/v1/${database}/documents/evaluation-preflight-probes/`
+
+function isIdentityRequest({ service, method, path, body }) {
+  return service === 'firestore' && method === 'GET' && body === undefined &&
+    typeof path === 'string' && path.startsWith(identityPathBase) &&
+    /^[a-f0-9]{32}$/.test(path.slice(identityPathBase.length))
+}
+
+function validIdentityResponse(value, resource) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === 1 && value.error !== null &&
+    typeof value.error === 'object' && !Array.isArray(value.error) &&
+    value.error.code === 404 && value.error.status === 'NOT_FOUND' &&
+    typeof value.error.message === 'string' && value.error.message.length > 0 &&
+    value.error.message.length <= 2048 && value.error.message.includes(resource)
+}
 
 export class EvaluationSetupError extends Error {
   constructor(code, diagnostic) {
@@ -125,6 +143,7 @@ function assertRequestScope(request) {
     throw new EvaluationSetupError('evaluation/out-of-scope-request')
   }
   if (method === 'GET' && path === coveragePath) return
+  if (isIdentityRequest(request)) return
   const listPath = `/v1/${collection}`
   if (method === 'GET' && path.startsWith(`${listPath}?`)) {
     const url = new URL(path, 'http://127.0.0.1')
@@ -164,6 +183,9 @@ function diagnosticTarget({ service, method, path }) {
     else { step = 'account-clear-name'; endpoint = `${authBase}:update` }
   } else if (service === 'hub') { step = 'emulator-registry'; endpoint = '/emulators' }
   else if (path === coveragePath) { step = 'firestore-coverage'; endpoint = coveragePath }
+  else if (isIdentityRequest({ service, method, path })) {
+    step = 'firestore-identity'; endpoint = `${identityPathBase}{probe}`
+  }
   else if (method === 'GET') {
     step = 'tasks-list'; endpoint = `/v1/${database}/documents/users/{evaluation-account}/tasks`
   } else if (method === 'DELETE') {
@@ -184,6 +206,8 @@ export function createLoopbackTransport({ onDiagnostic, coverageTimeoutMs = EVAL
     const { service, method, path, body } = request
     const payload = body === undefined ? undefined : JSON.stringify(body)
     const target = diagnosticTarget(request)
+    const identity = isIdentityRequest(request)
+    const responseLimitBytes = identity ? EVALUATION_IDENTITY_RESPONSE_LIMIT_BYTES : EVALUATION_RESPONSE_LIMIT_BYTES
     const timeoutMs = target.step === 'firestore-coverage' ? coverageTimeoutMs : EVALUATION_REQUEST_TIMEOUT_MS
     const requestNumber = ++sequence
     const started = performance.now()
@@ -191,7 +215,7 @@ export function createLoopbackTransport({ onDiagnostic, coverageTimeoutMs = EVAL
       // Diagnostics are observational and cannot change the transport contract.
       try { onDiagnostic?.(Object.freeze(event)) } catch { /* No remote error text. */ }
     }
-    report({ event: 'request-start', request: requestNumber, ...target, timeoutMs })
+    report({ event: 'request-start', request: requestNumber, ...target, timeoutMs, responseLimitBytes })
     return new Promise((resolve, reject) => {
       let outgoing
       let settled = false
@@ -200,7 +224,7 @@ export function createLoopbackTransport({ onDiagnostic, coverageTimeoutMs = EVAL
       let status = null
       const diagnostic = () => ({ request: requestNumber, ...target, phase,
         elapsedMs: Math.round(performance.now() - started),
-        timeoutMs, status, receivedBytes })
+        timeoutMs, responseLimitBytes, status, receivedBytes })
       const fail = (code, nativeCode) => {
         if (settled) return
         settled = true
@@ -235,17 +259,18 @@ export function createLoopbackTransport({ onDiagnostic, coverageTimeoutMs = EVAL
           response.on('data', chunk => {
             if (settled) return
             receivedBytes += chunk.length
-            if (receivedBytes > 8 * 1024 * 1024) fail('evaluation/response-too-large')
+            if (receivedBytes > responseLimitBytes) fail('evaluation/response-too-large')
             else chunks.push(chunk)
           })
           response.on('aborted', () => fail('evaluation/emulator-unavailable'))
           response.on('close', () => { if (!response.complete) fail('evaluation/emulator-unavailable') })
           response.on('end', () => {
             if (settled) return
-            if (status === null || status < 200 || status >= 300) return fail('evaluation/emulator-http-error')
+            if (identity ? status !== 404 : status === null || status < 200 || status >= 300) return fail('evaluation/emulator-http-error')
             const raw = Buffer.concat(chunks).toString('utf8')
             let value
             try { value = raw ? JSON.parse(raw) : {} } catch { fail('evaluation/invalid-emulator-response'); return }
+            if (identity && !validIdentityResponse(value, path.slice(4))) return fail('evaluation/firestore-emulator-not-identified')
             settled = true
             clearTimeout(deadline)
             report({ event: 'request-complete', ...diagnostic() })
@@ -276,9 +301,19 @@ export function verifyBaseline(tasks, displayName, date) {
   return { total: 5, open: 3, inProgress: 1, done: 1, notDone: 4 }
 }
 
-export function createEvaluationClient({ transport, onDiagnostic } = {}) {
+/**
+ * @param {{transport?: (request: {service: string, method: string, path: string, body?: unknown}) => Promise<unknown>, onDiagnostic?: (event: Record<string, unknown>) => void, firestoreIdentity?: 'coverage' | 'bounded-document'}} [options]
+ */
+export function createEvaluationClient({ transport, onDiagnostic, firestoreIdentity = 'coverage' } = {}) {
+  requireValue(firestoreIdentity === 'coverage' || firestoreIdentity === 'bounded-document', 'evaluation/invalid-identity-policy')
   const send = transport ?? createLoopbackTransport({ onDiagnostic })
   const request = async value => { assertRequestScope(value); return send(value) }
+  async function checkRegistry() {
+    const hub = await request({ service: 'hub', method: 'GET', path: '/emulators' })
+    for (const name of ['auth', 'firestore']) requireValue(hub?.[name]?.name === name &&
+      hub[name].host === EVALUATION_HOST && hub[name].port === EVALUATION_PORTS[name],
+    'evaluation/emulator-registry-mismatch')
+  }
   async function checkEmulators() {
     const root = await request({ service: 'auth', method: 'GET', path: '/' })
     requireValue(root?.authEmulator?.ready === true && root.authEmulator.apiSpec === '/emulator/openapi.json', 'evaluation/auth-emulator-not-identified')
@@ -286,17 +321,23 @@ export function createEvaluationClient({ transport, onDiagnostic } = {}) {
     requireValue(typeof config?.signIn?.allowDuplicateEmails === 'boolean' &&
       config.signIn.allowDuplicateEmails === false &&
       typeof config?.emailPrivacyConfig?.enableImprovedEmailPrivacy === 'boolean', 'evaluation/auth-emulator-config-mismatch')
-    const coverage = await request({ service: 'firestore', method: 'GET', path: coveragePath })
-    requireValue(coverage && typeof coverage === 'object' && !Array.isArray(coverage) &&
-      !Object.hasOwn(coverage, 'error'), 'evaluation/firestore-emulator-not-identified')
-    // No stable JSON coverage schema was verified. A positive Hub registry
-    // check therefore accompanies coverage; an arbitrary {} is insufficient.
-    const hub = await request({ service: 'hub', method: 'GET', path: '/emulators' })
-    for (const name of ['auth', 'firestore']) requireValue(hub?.[name]?.name === name &&
-      hub[name].host === EVALUATION_HOST && hub[name].port === EVALUATION_PORTS[name],
-    'evaluation/emulator-registry-mismatch')
-    // The emulator-only route fixes the project scope; it does not assert that
-    // unrelated local processes or a machine controlled by an attacker are safe.
+    if (firestoreIdentity === 'bounded-document') {
+      // The emulator-only Hub positively binds both services to the fixed
+      // loopback endpoints before a small, read-only Firestore protocol probe.
+      // This random non-task path is never written; a collision fails closed.
+      await checkRegistry()
+      const path = identityPathBase + randomBytes(16).toString('hex')
+      const identity = await request({ service: 'firestore', method: 'GET', path })
+      requireValue(validIdentityResponse(identity, path.slice(4)), 'evaluation/firestore-emulator-not-identified')
+    } else {
+      const coverage = await request({ service: 'firestore', method: 'GET', path: coveragePath })
+      requireValue(coverage && typeof coverage === 'object' && !Array.isArray(coverage) &&
+        !Object.hasOwn(coverage, 'error'), 'evaluation/firestore-emulator-not-identified')
+      // Preserve the existing D0 default and the accompanying registry check.
+      await checkRegistry()
+    }
+    // Fixed project paths and the positive emulator-only Hub registry constrain
+    // the local scope; they do not attest a machine controlled by an attacker.
     return true
   }
   async function accountInfo(account) {

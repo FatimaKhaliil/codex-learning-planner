@@ -15,18 +15,18 @@ import type { Firestore } from 'firebase/firestore'
 import { createTaskRepository, TASK_PAGE_SIZE } from '../src/tasks/repository.ts'
 import type { TaskRepository } from '../src/tasks/repository.ts'
 import { expectedEvaluationEnv, assertEvaluationFirebaseOptions, assertEvaluationAuthBinding } from '../config/evaluation-policy.ts'
-import { createEvaluationClient, createLoopbackTransport, EVALUATION_REQUEST_TIMEOUT_MS } from './evaluation-data-core.mjs'
+import { EVALUATION_REQUEST_TIMEOUT_MS } from './evaluation-data-core.mjs'
 import { BenchmarkError, buildPlan, OPERATIONS, REPETITIONS, SIZES, runBenchmark, safeBenchmarkCode, describeBenchmarkFailure } from './firestore-benchmark-core.ts'
 import type { BenchmarkRecord, BenchmarkSession } from './firestore-benchmark-core.ts'
 import { createBenchmarkOutput } from './firestore-benchmark-output.ts'
-import { assertBenchmarkPreflight, benchmarkIdentity, BENCHMARK_COVERAGE_TIMEOUT_MS, collectBenchmarkCleanup } from './firestore-benchmark-safety.ts'
+import { createBenchmarkPreflight, benchmarkIdentity, BENCHMARK_PREFLIGHT_POLICY, collectBenchmarkCleanup, cleanupBenchmarkDocuments } from './firestore-benchmark-safety.ts'
 import type { BenchmarkCleanupFailure } from './firestore-benchmark-safety.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const PROJECT = 'demo-learning-planner'
 const AUTH = 'http://127.0.0.1:9099'
 const FIRESTORE = 'http://127.0.0.1:8081'
-const preflight = createEvaluationClient({ transport: createLoopbackTransport({ coverageTimeoutMs: BENCHMARK_COVERAGE_TIMEOUT_MS }) })
+const preflight = createBenchmarkPreflight()
 const authBase = `/identitytoolkit.googleapis.com/v1/projects/${PROJECT}/accounts`
 
 interface OwnedAccount {
@@ -119,10 +119,7 @@ async function accountExists(account: OwnedAccount): Promise<boolean> {
 async function assertEnvironment(onDiagnostic?: (event: unknown) => void): Promise<void> {
   // No dotenv is loaded. Proxy settings are inspected without printing or
   // changing their values; an unsafe Node SDK proxy path is rejected.
-  const checker = onDiagnostic ? createEvaluationClient({ transport: createLoopbackTransport({
-    coverageTimeoutMs: BENCHMARK_COVERAGE_TIMEOUT_MS, onDiagnostic,
-  }) }) : preflight
-  await assertBenchmarkPreflight(() => checker.checkEmulators(), process.env)
+  await (onDiagnostic ? createBenchmarkPreflight({ onDiagnostic }) : preflight)()
 }
 
 function makeSessionFactory(runUuid: string, accounts: OwnedAccount[], journal: () => void) {
@@ -156,12 +153,7 @@ function makeSessionFactory(runUuid: string, accounts: OwnedAccount[], journal: 
         { stage: 'documents', run: async () => {
           if (!repository) return
           assertBinding()
-          for (let pages = 0; ; pages++) {
-            requireSafe(pages < 100)
-            const page = await repository.list()
-            if (!page.tasks.length) break
-            for (const task of page.tasks) { await assertSafe(); await repository.remove(task.id) }
-          }
+          await cleanupBenchmarkDocuments(repository, assertSafe)
         } },
         { stage: 'account', run: async () => {
           if (await accountExists(account)) {
@@ -263,7 +255,7 @@ function metadata() {
       'scripts/firestore-benchmark.ts', 'scripts/firestore-benchmark-core.ts', 'scripts/firestore-benchmark-output.ts',
       'scripts/firestore-benchmark-safety.ts', 'config/evaluation-policy.ts', 'scripts/evaluation-data-core.mjs'].map(path => [path, hash(path)])),
     design: { sizes: SIZES, operations: OPERATIONS, repetitions: REPETITIONS, planned: buildPlan().length,
-      pageSize: TASK_PAGE_SIZE, preflightTimeouts: { coverageMs: BENCHMARK_COVERAGE_TIMEOUT_MS, otherHttpMs: EVALUATION_REQUEST_TIMEOUT_MS, retries: 0 },
+      pageSize: TASK_PAGE_SIZE, preflight: BENCHMARK_PREFLIGHT_POLICY,
       warmupCyclesPerSize: 1, order: 'size ascending; operations in declared order; repetitions ascending',
       clock: 'performance.now()', standardDeviation: 'sample; n-1; successful verified rows only',
       scope: 'Node Firebase SDK repository latency against local emulators; no browser rendering or production capacity claim' },
@@ -280,7 +272,7 @@ async function main() {
   }
   if (args.length === 1 && args[0] === '--preflight') {
     await assertEnvironment(event => console.error(JSON.stringify({ scope: 'local-firestore-benchmark-preflight', diagnostic: event })))
-    console.log(JSON.stringify({ mode: 'preflight-only-no-accounts-no-results', status: 'success', coverageTimeoutMs: BENCHMARK_COVERAGE_TIMEOUT_MS, otherHttpTimeoutMs: EVALUATION_REQUEST_TIMEOUT_MS }))
+    console.log(JSON.stringify({ mode: 'preflight-only-no-accounts-no-results', status: 'success', preflight: BENCHMARK_PREFLIGHT_POLICY }))
     return
   }
   if (args.length !== 1 || args[0] !== '--run') throw new BenchmarkError('benchmark/unsafe-environment')

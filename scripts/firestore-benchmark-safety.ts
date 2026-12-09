@@ -1,7 +1,30 @@
 import { BenchmarkError, SIZES, describeBenchmarkFailure } from './firestore-benchmark-core.ts'
 import type { BenchmarkFailureDetails } from './firestore-benchmark-core.ts'
+import type { TaskRepository } from '../src/tasks/repository.ts'
+import { createEvaluationClient, EVALUATION_REQUEST_TIMEOUT_MS,
+  EVALUATION_IDENTITY_RESPONSE_LIMIT_BYTES, EVALUATION_RESPONSE_LIMIT_BYTES } from './evaluation-data-core.mjs'
 
-export const BENCHMARK_COVERAGE_TIMEOUT_MS = 10000
+export const BENCHMARK_PREFLIGHT_POLICY = Object.freeze({
+  firestoreIdentity: 'bounded-document' as const,
+  timeoutMs: EVALUATION_REQUEST_TIMEOUT_MS,
+  identityResponseLimitBytes: EVALUATION_IDENTITY_RESPONSE_LIMIT_BYTES,
+  defaultResponseLimitBytes: EVALUATION_RESPONSE_LIMIT_BYTES,
+  coverageRequests: false,
+  retries: 0,
+})
+
+interface ProbeRequest { service: string; method: string; path: string; body?: unknown }
+
+/** Fixed benchmark policy shared by startup, every trial and owned cleanup. */
+export function createBenchmarkPreflight(options: {
+  transport?: (request: ProbeRequest) => Promise<unknown>
+  onDiagnostic?: (event: unknown) => void
+  env?: Record<string, string | undefined>
+} = {}) {
+  const checker = createEvaluationClient({ transport: options.transport, onDiagnostic: options.onDiagnostic,
+    firestoreIdentity: BENCHMARK_PREFLIGHT_POLICY.firestoreIdentity })
+  return () => assertBenchmarkPreflight(() => checker.checkEmulators(), options.env ?? process.env)
+}
 
 export async function assertBenchmarkPreflight(checkEmulators: () => Promise<unknown>,
   env: Record<string, string | undefined>): Promise<void> {
@@ -17,6 +40,20 @@ export interface BenchmarkCleanupFailure extends BenchmarkFailureDetails {
 }
 export interface BenchmarkCleanupAction {
   stage: BenchmarkCleanupStage; run: () => void | Promise<void>
+}
+
+/** The caller must provide its privately bound, already verified repository. */
+export async function cleanupBenchmarkDocuments(repository: Pick<TaskRepository, 'list' | 'remove'>,
+  assertSafe: () => Promise<void>): Promise<void> {
+  for (let pages = 0; ; pages++) {
+    if (pages >= 100) throw new BenchmarkError('benchmark/unsafe-environment')
+    const page = await repository.list()
+    if (!page.tasks.length) return
+    for (const task of page.tasks) {
+      await assertSafe()
+      await repository.remove(task.id)
+    }
+  }
 }
 
 /** Fail closed remotely; still release every local resource and save diagnostics. */

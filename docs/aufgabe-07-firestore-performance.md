@@ -6,6 +6,8 @@
 
 Dieser Abschnitt beschreibt die ursprüngliche Vorbereitung. Der später von der Entwicklerin gemeldete unvollständige Windows-Lauf und die daraufhin vorgenommene Korrektur werden im Abschnitt „Nachbesserung nach dem ersten Windows-Lauf“ getrennt dokumentiert.
 
+**Aktueller Benchmark-Stand:** Die Korrektur vom 09.12.2026 unter „Coverage-Response-Limit: Fortsetzung nach Unterbrechung“ ersetzt die wiederholten Coverage-Downloads durch eine begrenzte kombinierte Identitätsprüfung. Die vorherigen Abschnitte und Testergebnisse bleiben als Entwicklungshistorie erhalten; insbesondere beschreibt das dort genannte Coverage-Budget nicht mehr die aktuelle Benchmark-Policy.
+
 - Repository: `FatimaKhaliil/codex-learning-planner`.
 - Bestehender Remote-Branch: `eval/aufgabe-07-security-codequality-2026-12-08`; nach sauberem Start lokal von `FETCH_HEAD` bereitgestellt.
 - Ausgangscommit: `b5b406508209876640caa6ae1fbdb7ea87d5f526`.
@@ -263,3 +265,125 @@ Die echte SDK-/Emulatorintegration dieser Korrektur bleibt lokal zu verifizieren
 Geänderte Dateien dieser Korrektur: `scripts/evaluation-data-core.mjs`, `scripts/firestore-benchmark.ts`, `scripts/firestore-benchmark-core.ts`, `scripts/firestore-benchmark-output.ts`, `scripts/firestore-benchmark-safety.ts`, `tests/evaluation-transport.test.ts`, die drei `tests/firestore-benchmark*.test.ts` und dieses Dokument. Keine Änderungen an `src/`, Rules, Paket-/Lockfile, vorhandenen CSV-Nachweisen oder den 19 manuellen Prüfungen. Keine neue Abhängigkeit, kein Merge und kein Deployment.
 
 Separat gemessene Korrekturphase einschließlich Fehleranalyse, Umsetzung, Dokumentation, isolierten Tests, Review und Remote-Leseprüfung: **08.12.2026, 20:47:48–21:01:50 UTC / 21:47:48–22:01:50 Europe/Berlin**, somit **14 Minuten 2 Sekunden (842 Sekunden)** verstrichene Interaktionszeit. Dies ist keine Benchmarkdauer; parallele Agentenzeiten werden nicht addiert. Die anschließende Git-Veröffentlichung und Abschlussverifikation liegen nach diesem Messpunkt und werden im Abschlussbericht gesondert abgegrenzt. Die ursprüngliche Vorbereitungszeit von 23 Minuten 40 Sekunden bleibt unverändert.
+
+## Coverage-Response-Limit: Fortsetzung nach Unterbrechung – 09.12.2026
+
+### Ausgangszustand und bestätigter aktueller Fehler
+
+Basis ist unverändert `9d76f94c9d06c72134c8192227940d7003c36247` auf `eval/aufgabe-07-security-codequality-2026-12-08`. Bei der Fortsetzung waren HEAD korrekt und der Arbeitsbaum sauber. Der zuvor wegen Nutzungslimits unterbrochene Abschnitt hatte nur Analyse durchgeführt; es gab keine unvollständigen Quelltextänderungen oder neuen Messdateien zu übernehmen. Die bisherigen Fehlerpfad- und Zeitnachweise bleiben erhalten.
+
+Die Entwicklerin meldete vom Windows-Rechner: Auth Ready HTTP 200 in 21 ms, Auth Config HTTP 200 in 6 ms; Coverage HTTP 200, danach `evaluation/response-too-large` in `reading-response`, 8454093 empfangene Bytes und 1152 ms bei 10000 ms Timeout. Vor dem ersten Lauf war die vollständige Coverage-Antwort laut Entwicklerin nur 28049 Bytes groß. Das sind **berichtete lokale Befunde**, keine hier neu gemessenen Emulatorwerte.
+
+Der Transport begrenzte jede Antwort auf **8388608 Bytes (8 MiB)**. Er zählt den nächsten Chunk zunächst mit, speichert ihn bei Überschreitung aber nicht mehr und zerstört die Anfrage. Die gemeldeten 8454093 Bytes liegen 65485 Bytes über dieser Grenze und passen zu diesem Fehlerpfad. Die Zahl bezeichnet empfangene Bytes **bis zum Abbruch**, nicht die vollständige Größe der großen Antwort. Das belegt den Response-Limit-Abbruch dieses neuen Preflights; ein Timeout löste ihn nicht aus. Die ursprünglich maskierte Ursache des älteren Benchmarkabbruchs ist damit nicht rückwirkend bewiesen.
+
+### Wachstum und wiederholte Abfragen
+
+Die Coverage-Antwort ist ein Diagnosebericht zu Regelauswertungen und enthält Auswertungsinformationen bzw. -werte. Sie ist kein konstanter Healthcheck. Der berichtete Empfangsumfang ist bereits mehr als 301-mal so groß wie die ursprünglich gemeldete Antwort. Dieser Vergleich ist nur eine Untergrenze der Größenänderung; es wurde keine vollständige große Antwort eingelesen und keine Wachstumsfunktion pro Dokument oder Request gemessen.
+
+Im bestehenden Code führt jeder erfolgreiche `assertEnvironment()` genau eine Coverage-Abfrage aus. Für einen fehlerfreien vollständigen Lauf lässt sich aus dem Kontrollfluss ableiten:
+
+| Ursprung je Datenmenge N | Abfragen |
+| --- | --- |
+| 5 Warmups + 50 Messversuche, jeweils drei Sicherheitsvorprüfungen außerhalb des Timers | 55 × 3 = 165 |
+| Sessioneinrichtung | 3 |
+| Cleanup: Vorprüfung, Prüfung vor jedem Task-Delete, Vorprüfung vor Auth-Delete | N + 2 |
+| Summe je Datenmenge | N + 170 |
+
+Das ergibt für N=10/100/500 **180/270/670** und einschließlich einer globalen Startprüfung **1121** Coverage-Downloads. Dies sind **aus dem Code abgeleitete Aufrufzahlen**, keine gemessenen Requests des Windows-Laufs; Fehlerpfade können davon abweichen. Wiederholte Downloads, Pufferung und JSON-Verarbeitung des wachsenden Berichts belasten den Versuchsaufbau. Ein bloßes größeres Limit oder HEAD/OPTIONS ohne positive Antwortvalidierung wäre dafür keine belastbare Lösung. Wie genau der verwendete Emulator einzelne Auswertungswerte intern akkumuliert und welcher zusätzliche Lastanteil dadurch entstand, wurde hier nicht gemessen.
+
+### Ressourcengebundene kombinierte Identitätsprüfung
+
+Der Benchmark verwendet jetzt explizit `firestoreIdentity: 'bounded-document'`. Bei **jeder** Vorprüfung gilt dieselbe Reihenfolge:
+
+1. Proxyguard und die bisherigen Auth-Ready-/Demo-Auth-Konfigurationsprüfungen.
+2. Der emulatorbezogene Hub-Endpunkt `http://127.0.0.1:4400/emulators` muss Auth und Firestore mit exakten Namen, `127.0.0.1` und 9099/8081 bestätigen. Bei Abweichung wird Firestore gar nicht angesprochen.
+3. Ein rein lesender Firestore-REST-Aufruf auf eine frisch kryptographisch zufällige 128-Bit-Probeadresse: `http://127.0.0.1:8081/v1/projects/demo-learning-planner/databases/(default)/documents/evaluation-preflight-probes/{probe}`. Diese Adresse liegt außerhalb aller `users/.../tasks`-Pfade und wird niemals beschrieben.
+4. Erfolg verlangt den vollständigen HTTP-Status **404**, ein gültiges JSON-Fehlerobjekt mit numerischem Code 404, Status `NOT_FOUND` und einer begrenzten Meldung, die die **exakte angefragte Ressourcenadresse einschließlich neuer Zufallskennung** enthält. Eine generische 404-Meldung reicht nicht. HTML, leere/ungültige JSON-Antworten, andere Ressourcen, Redirects, HTTP 200 bzw. eine zufällige Dokumentkollision und andere Statuscodes führen zum Abbruch.
+
+Diese Prüfung verbindet die positive Emulatorregistrierung mit einer frischen, an Projekt, Datenbank und konkrete Ressource gebundenen Firestore-Protokollantwort. Sie ersetzt die Identitätsfunktion der Coverage-Probe; es werden keine Sicherheitsprüfungen übersprungen oder gecacht. Es gibt keinen Fallback auf Produktionsdienste oder eine abgeschwächte Ersatzprüfung. Ein manipulierter lokaler Rechner könnte weiterhin Antworten und Hub fälschen; weder die frühere Coverage-Objektprüfung noch diese lokale Kombination ist kryptographische Serverauthentifizierung. Der Ansatz setzt wie bisher vertrauenswürdige lokale Emulatorprozesse voraus.
+
+Die rein lesende Protokollprobe verwendet wie die vorhandene lokale HTTP-Verwaltung den Emulator-Owner-Header ausschließlich am festgelegten Loopback-Endpunkt. Sie ist kein Security-Rules-Test. Die gemessenen Aufgabenoperationen und die normale Bereinigung verwenden weiterhin den regulär angemeldeten Client und das unveränderte Repository; die Probe ersetzt weder dessen Authentifizierung noch Token- und UID-Bindungsprüfungen.
+
+| Requestart | Maximal gepufferte Antwort | Gesamtfrist |
+| --- | --- | --- |
+| Neue Firestore-Protokollprobe | **65536 Bytes (64 KiB)** | **3000 ms** |
+| Andere vorhandene HTTP-Antworten | **8388608 Bytes (8 MiB), unverändert** | **3000 ms, unverändert** |
+| Bestehender D0-Standard mit Coverage | **8 MiB, unverändert** | **3000 ms, unverändert** |
+
+Das Größenlimit wird beim Empfang jedes Chunks überprüft; ein überschreitender Chunk wird nicht in die Antwortpuffer aufgenommen. Eine laufende Anfrage hat eine einzige begrenzte Deadline, die weder durch Datenhäppchen noch durch Retries verlängert wird. Die zufällige Kennung und Antwortinhalte werden nicht protokolliert; Diagnosen enthalten nur das feste `{probe}`-Template, sichere Fehlercodes, Phase, Budget, Status und Bytezähler. `--preflight` zeigt zusätzlich das angewandte Antwortlimit. Im neuen Run-Manifest steht die gemeinsame Policy unter `metadata.design.preflight`.
+
+Die Option betrifft ausschließlich den Benchmark. Der bestehende D0-Client behält seinen bisherigen Coverage-Standard; dessen mögliches Größenproblem bei einem bereits stark belasteten gemeinsamen Emulator wird nicht als gelöst ausgegeben. Kein `.env`-Lader, keine Änderung an `.env.local`, kein neues Paket und keine Änderung von Rules oder Anwendungscode.
+
+### Vorbereitung und Cleanup bei 100 und 500 Dokumenten
+
+Startup, Trialvorbereitung, Wiederherstellung und Cleanup verwenden dieselbe neue Benchmark-Factory. Somit hängt ihre Identitätsprüfung nicht mehr von der historischen Coverage-Größe ab. Die gemessenen CRUD-/Lesemethoden, 150er-Plan, Warmups, Baselines, Cursor mit Seitengröße 50 und Statistikdefinition bleiben unverändert. Die geänderte ungemessene Prüflast kann den Emulatorzustand zwischen Versuchen beeinflussen; Runs verschiedener Harness-Versionen müssen deshalb anhand Commit/Sourcehash/Policy getrennt betrachtet werden.
+
+Die vorhandene Cleanup-Schleife wurde ohne Änderung ihres Ablaufs als `cleanupBenchmarkDocuments()` testbar herausgezogen: immer erste Seite lesen, bis zu 50 Tasks löschen, erneut lesen, bis die Sammlung leer ist; maximal 100 Durchgänge. Vor jedem Delete bleibt `assertSafe()` einschließlich App-, Token-, UID- und Emulatorbindung aktiv. Der Aufrufer übergibt ausschließlich sein privat gebundenes Repository. Bei Fehler stoppt die Remote-Kette vor dem Auth-Delete; lokale Ressourcen werden dennoch freigegeben. Die abschließende Kontoprüfung/-löschung und deren Abwesenheitsnachweis bleiben erhalten.
+
+Isolierte Regressionen prüfen die **tatsächlich verwendete** Cleanup-Funktion mit 100 bzw. 500 synthetischen Dokumenten: 3 bzw. 11 Listenabrufe einschließlich leerer Abschlussseite, je ein neuer erfolgreicher Preflight vor jedem Delete, danach erst Auth-Cleanup. Eine weitere Regression lässt die Identitätsprüfung nach dem ersten Delete scheitern: die übrigen 99 Aufgaben und das Konto bleiben erhalten, lokale Freigabe läuft. Das belegt den Harness-Kontrollfluss, keinen echten Firestore-/Rules-Integrationslauf.
+
+### Sicheres Vorgehen für das verbliebene Konto des ersten Laufs
+
+Der alte Zustand `active/error` beweist weder aktuellen Kontobestand noch Dokumentzahl. Die derzeitige Sessionbereinigung arbeitet absichtlich nur mit prozesslokal reservierten eigenen Konten; Passwörter und private Reservierungsflags wurden nicht persistiert. Der Benchmark übernimmt ein altes Konto deshalb nicht und setzt dessen Kennwort nicht zurück. Ein neuer `--run` würde neue UUIDs verwenden und die alten Reste nicht automatisch bereinigen.
+
+Für eine gesonderte lokale Bereinigung ist folgender Wartungsablauf erforderlich; er wurde hier **anhand des Codes geprüft, nicht am Windows-Emulator ausgeführt**:
+
+1. Das exakte ursprüngliche Run-Verzeichnis und `run.json` ausschließlich lesen, SHA-256 notieren und Rohdaten/Manifest unverändert aufbewahren. Projekt muss `demo-learning-planner` sein, die dokumentierten Endpunkte müssen exakt zu 9099/8081/4400 passen. Die UUID aus dem ursprünglichen Run-Verzeichnis muss genau die UID `e07-perf-<UUID>-n100` ergeben; genau ein Manifest-Kontoeintrag mit Größe 100 muss dazu passen. Kein Präfixscan und keine frei gewählte fremde UID.
+2. Nur bestätigte Erstellungszustände `created` oder `active` mit dazu passender Laufhistorie erlauben eine weitere Prüfung. Bei `reserved`, `uncertain`, `not-created`, widersprüchlichem oder fehlendem Manifest abbrechen. Diese Zustände und das lokal vertrauenswürdige Originalmanifest ersetzen keine aktuelle Bestandsprüfung.
+3. Den unten angegebenen neuen Preflight erfolgreich ausführen. Danach ausschließlich den projektbezogenen Auth-Lookup `/identitytoolkit.googleapis.com/v1/projects/demo-learning-planner/accounts:lookup` auf 9099 für **genau diese UID und die daraus abgeleitete synthetische `example.test`-Adresse** verwenden. Maximal ein Treffer, beide Identitäten müssen exakt stimmen. Die Rohantwort niemals ausgeben oder speichern: der Emulator-`fakeHash` kann das ursprüngliche Kennwort enthalten.
+4. Ausschließlich `users/<exakte UID>/tasks` vollständig, duplikatfrei und begrenzt paginieren. Erwartbar ist eine Teilmenge der 100 Baseline-IDs und gegebenenfalls `benchmark-created`, mit den bekannten synthetischen Feldern/Änderungsvarianten. Fremde Pfade, unerwartete IDs/Felder oder unklare Eigentümerschaft bedeuten Abbruch. UID und ermittelte Anzahl vor dem Löschen gesondert prüfen.
+5. Für ein exklusives Wartungsfenster ohne andere Schreiber auf diesem Benchmarkkonto sorgen. Nur die so verifizierten Dokumente löschen; vor jedem Write erneut Emulator- und exakte Kontobindung prüfen. Bei privilegierter lokaler REST-Wartung `currentDocument.updateTime` als Vorbedingung verwenden und bei zwischenzeitlichen Änderungen abbrechen. Erst nach erneut bestätigter leerer Task-Sammlung das exakt zugehörige Auth-Konto über den projektbezogenen `accounts:delete`-Endpunkt löschen und durch Lookup seine Abwesenheit bestätigen.
+6. Zeitpunkt, Originalmanifest-Hash, synthetische UID, Anzahl, sichere Fehlercodes und Ergebnis in einem **separaten** Recoveryprotokoll dokumentieren. Keine Passwörter, Tokens oder kompletten Auth-Antworten übernehmen. Originaldateien und D0 bleiben unverändert. Eine privilegierte Wartung wäre kein Nachweis regulärer Client-/Rules-CRUD.
+
+Es werden bewusst keine ungebundenen DELETE-Kommandos oder ein globaler Reset angeboten. Ein ausführbarer Recovery-Helper müsste diese Manifest-/Identitäts- und Schreibschutzprüfungen separat implementieren und testen; die aktuelle Korrektur autorisiert keinen automatischen Zugriff auf alte Konten. Hier wurde das Windows-Restkonto weder gelesen noch gelöscht.
+
+### Windows PowerShell: anschließende lokale Prüfung ohne Messreihe
+
+Bestehende lokale Demo-Emulatoren mit Auth 9099, Firestore 8081 und Hub 4400 weiterverwenden. Keinen Emulatorreset und keinen Neustart zur Verkleinerung der Coverage durchführen. Nach Übernahme des Korrekturcommits auf demselben Branch:
+
+```powershell
+Set-Location C:\Projekte\codex-learning-planner
+git branch --show-current
+.\node_modules\.bin\tsc.cmd --project tsconfig.firestore-benchmark.json --noEmit
+if ($LASTEXITCODE -ne 0) { throw "Benchmark-Typprüfung fehlgeschlagen." }
+node --experimental-strip-types .\scripts\firestore-benchmark.ts --preflight
+if ($LASTEXITCODE -ne 0) { throw "Identitätsprüfung fehlgeschlagen; Diagnose sichern. Keine Messreihe starten." }
+```
+
+Erwartet werden vier vollständige GET-Prüfungen in der Reihenfolge Auth Ready, Auth Config, Hub, `firestore-identity`; die letzte Protokollantwort ist **absichtlich HTTP 404**. Erfolg endet mit `status: success`, `preflight-only-no-accounts-no-results`, `firestoreIdentity: bounded-document`, `identityResponseLimitBytes: 65536` und `coverageRequests: false`. Die alte Coverage-Antwort darf dabei nicht angefordert werden. Der Befehl erzeugt keine Konten, verändert keine Aufgaben und legt keine Messdateien an. Bei unbekanntem Antwortformat oder fehlender Ressourcenbindung bricht er ab; dieses Format muss am echten lokalen Emulator noch bestätigt werden.
+
+### Primärquellen und Nachweisgrenzen
+
+- [Firebase CLI v15.34.2: Hub](https://github.com/firebase/firebase-tools/blob/v15.34.2/src/emulator/hub.ts): `GET /emulators` und Registry-Zuordnung.
+- [Firebase CLI v15.34.2: Firestore-Emulator](https://github.com/firebase/firebase-tools/blob/v15.34.2/src/emulator/firestoreEmulator.ts): Emulatorinformationen; `:securityRules` ist hier ein **PUT zum Ändern der Regeln**, kein belegter kleiner GET-Healthcheck und wird nicht verwendet.
+- [Firestore-API, primäre Protokolldefinition](https://github.com/googleapis/googleapis/blob/master/google/firestore/v1/firestore.proto): `GetDocument` und seine REST-Route. Die API definiert keinen versionsübergreifend garantierten englischen Fehlertext; die Probe verlangt deshalb nur die konkrete Ressourcenbindung und keinen bestimmten Satz.
+- [Firebase: Firestore-Emulator, Regelauswertungen](https://firebase.google.com/docs/emulator-suite/connect_firestore#visualize_rules_evaluations): Coverage dient der Regelauswertungsdiagnose. Es wird keine feste Obergrenze des Berichts oder gemessene Wachstumsrate aus der Dokumentation abgeleitet.
+
+Echte Emulator-/SDK-Integration dieser Korrektur wurde in der Cloud nicht durchgeführt. Port 8081 ist dort für Systemdienste reserviert; diese wurden weder beendet noch umkonfiguriert. Die tatsächliche Windows-Prüfung der neuen Probe, der Bestand des Restkontos und ein späterer echter 100-/500-Dokumentlauf bleiben offen. Es wurde **keine vollständige Messreihe gestartet**, kein Produktivdienst angesprochen und kein Usability-Ergebnis erzeugt. Die ursprünglichen Messdaten und die 19 manuellen Prüfungen bleiben unverändert.
+
+### Tatsächlich ausgeführte Regressionen und Korrekturen
+
+| Prüfung | Beobachtetes Ergebnis | Reichweite |
+| --- | --- | --- |
+| Vier gezielte Testdateien: Benchmark-Core, Output, Safety, Evaluation-Transport | **71/71 bestanden**, keine Fehler/Skips | 44 Benchmark- und 27 Transportfälle einschließlich Untertests; Test-Doubles, virtuelle Uhren, temporäre Dateien |
+| `npm test` | **136/136 bestanden**, keine Fehler/Skips | Bestehende Unit-/Konfigurationsregressionen einschließlich Auth, Aufgaben, Kalender, Dashboard und D0-Schutzlogik; keine echte Firebase-Integration |
+| `node_modules/.bin/tsc --project tsconfig.firestore-benchmark.json --noEmit` | Exit 0 | Strenge Benchmark-Typprüfung nach Korrektur der Typdeklaration |
+| `npm run typecheck` | Exit 0 | Bestehende Anwendungstypprüfung |
+| `node --experimental-strip-types --check scripts/firestore-benchmark.ts` und `node --check scripts/evaluation-data-core.mjs` | Beide Exit 0 | Syntax, keine Emulatorausführung |
+| CLI `--plan` | 150 geplante Versuche; READ_ALL weiterhin 1/3/11 Abrufe | Rein offline, keine Konten oder Messdateien |
+| `git diff --check` und Dateireview | Erfolgreich | Nur erforderliche Messskript-, Test- und Dokumentationskorrekturen |
+
+Neue Regressionen reproduzieren das Größenlimit mit 8454093 **künstlichen** Empfangsbytes und prüfen die separate 64-KiB-Grenze einschließlich Randwert, fehlerhafte und unvollständige Antworten, Redirects, Dokumentkollision, generische bzw. falsch gebundene `NOT_FOUND`-Antworten, fremde Projekte, Query-/Pfadmanipulation, Mutationsverbote und fehlerhafte Hub-Registrierung. Die tatsächliche Cleanup-Funktion wird für 100/500 Dokumente, einen späteren Vorprüfungsfehler und eine endlose Seitenquelle geprüft. Die vorhandenen Outputtests gegen das Überschreiben alter Runs bleiben Bestandteil der Suite. Das sind keine neuen wissenschaftlichen Latenzwerte.
+
+Während der Umsetzung meldete die Benchmark-Typprüfung zunächst `TS2353`: Die aus JavaScript abgeleitete Optionssignatur enthielt nur den neuen Parameter mit Defaultwert, aber nicht `transport`/`onDiagnostic`. Eine explizite JSDoc-Optionsdeklaration korrigiert die Schnittstelle; danach bestanden Typprüfung und Regressionen. Bei der Gestaltung des Probepfads wurde außerdem eine reservierte `__...__`-Collection-ID vermieden. Es wurden keine Sicherheitsguards entfernt, um Prüfungen zum Bestehen zu bringen.
+
+Geänderte Dateien: `scripts/evaluation-data-core.mjs` (optionale Protokollprobe, getrenntes Limit), `scripts/firestore-benchmark-safety.ts` (gemeinsame Policy/Factory und testbare Cleanup-Schleife), `scripts/firestore-benchmark.ts` (Verwendung und Metadaten), `scripts/firestore-benchmark-core.ts` (freigegebene Diagnosevorlage/Policyfehler), `tests/evaluation-transport.test.ts`, `tests/firestore-benchmark-safety.test.ts` und dieses Dokument. Anwendungscode, Rules, Projekt-/Paketkonfiguration, Lockfile und bestehende Evaluationsdaten bleiben unverändert. Kein Merge oder Deployment.
+
+### Zeitnachweis einschließlich unterbrochenem Abschnitt
+
+| Phase | Nachvollziehbare Zeitanker | Aussage |
+| --- | --- | --- |
+| Analyse vor dem Nutzungslimit, 08.12.2026 | Beginn 21:07:26 UTC / 22:07:26 Europe/Berlin; letzter expliziter Uhrzeitanker 21:09:05 UTC / 22:09:05 Europe/Berlin | **Mindestens 1 Minute 39 Sekunden (99 Sekunden)** sind belegt. Danach fanden noch Quellensuche und Agentenrückmeldungen statt; der genaue Abbruchzeitpunkt wurde nicht gemessen. Keine Änderungen oder abgeschlossenen neuen Tests in dieser Phase. |
+| Fortsetzung am 09.12.2026 bis zum dokumentierten Abschlussprüfungsanker | 18:19:11–18:31:32 UTC / 19:19:11–19:31:32 Europe/Berlin | **12 Minuten 21 Sekunden (741 Sekunden)** gemessene verstrichene Interaktionszeit einschließlich Implementierung, Dokumentation, Regressionen, Review und Toolwartezeiten. |
+
+Bis zu diesem letzten Zeitanker sind damit **mindestens 14 Minuten (840 Sekunden)** dieser Coverage-Limit-Korrektur belegt. Das ist bewusst **keine exakt rekonstruierte Gesamtdauer**: Der nicht zeitlich belegte Rest vor dem Nutzungslimit ist zusätzlich angefallen. Die lange Unterbrechung wird nicht als aktive Bearbeitungszeit ausgegeben; parallele Agentenzeiten werden nicht addiert. Git-Veröffentlichung und letzte Abschlusskontrollen nach dem Tabellenanker werden im Abschlussbericht separat zeitlich abgegrenzt. Die früher dokumentierten 23 Minuten 40 Sekunden der ursprünglichen Vorbereitung und die Zeiten der vorherigen Diagnosekorrektur werden nicht überschrieben oder dieser Nachbesserung zugerechnet.

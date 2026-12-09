@@ -4,9 +4,10 @@ import http from 'node:http'
 import test from 'node:test'
 import type { TestContext } from 'node:test'
 import {
-  createLoopbackTransport, EVALUATION_EMAIL, EVALUATION_PORTS,
+  createEvaluationClient, createLoopbackTransport, EVALUATION_EMAIL, EVALUATION_PORTS,
   EVALUATION_PROJECT, EVALUATION_REQUEST_TIMEOUT_MS, EVALUATION_UID,
   EVALUATION_COVERAGE_TIMEOUT_MAX_MS,
+  EVALUATION_IDENTITY_RESPONSE_LIMIT_BYTES, EVALUATION_RESPONSE_LIMIT_BYTES,
   EvaluationSetupError,
 } from '../scripts/evaluation-data-core.mjs'
 
@@ -42,8 +43,8 @@ function fixture(t: TestContext, destroyError?: Error) {
     call.callback(incoming)
     return incoming
   }
-  const finish = (value: unknown = {}, call = calls.at(-1)) => {
-    const incoming = response(call)
+  const finish = (value: unknown = {}, call = calls.at(-1), status = 200) => {
+    const incoming = response(call, status)
     incoming.emit('data', Buffer.from(JSON.stringify(value)))
     incoming.complete = true
     incoming.emit('end')
@@ -121,11 +122,12 @@ test('only an explicitly configured read-only Coverage request gets the bounded 
     await rejected
     assert.equal(mock.events.filter(event => event.event === 'request-start').every(event => event.timeoutMs === 10000), true)
   })
-  await t.test('Auth, Hub and ordinary Firestore reads retain 3000ms', async child => {
+  await t.test('Auth, Hub, ordinary Firestore reads and identity probes retain 3000ms', async child => {
     const mock = fixture(child)
     const transport = createLoopbackTransport({ coverageTimeoutMs: 10000 })
     for (const request of [ready, { service: 'hub', method: 'GET', path: '/emulators' },
-      { service: 'firestore', method: 'GET', path: `/v1/${collection}?pageSize=1000` }]) {
+      { service: 'firestore', method: 'GET', path: `/v1/${collection}?pageSize=1000` },
+      { service: 'firestore', method: 'GET', path: `/v1/${database}/documents/evaluation-preflight-probes/${'a'.repeat(32)}` }]) {
       const pending = transport(request)
       const rejected = assert.rejects(pending, (error: any) => {
         assert.equal(error.diagnostic.timeoutMs, 3000)
@@ -135,7 +137,7 @@ test('only an explicitly configured read-only Coverage request gets the bounded 
       child.mock.timers.tick(3000)
       await rejected
     }
-    assert.equal(mock.calls.length, 3)
+    assert.equal(mock.calls.length, 4)
   })
 })
 
@@ -320,4 +322,163 @@ test('a failing diagnostic renderer cannot change success or failure semantics',
   t.mock.timers.tick(3000)
   await rejected
   assert.equal(renderCalls, 4)
+})
+
+const probeBase = `/v1/${database}/documents/evaluation-preflight-probes/`
+const probe = { service: 'firestore', method: 'GET', path: probeBase + 'a'.repeat(32) }
+const missingForPath = (path: string) => ({ error: { code: 404, status: 'NOT_FOUND',
+  message: `Document (${path.slice(4)}) not found.` } })
+const missingProbe = missingForPath(probe.path)
+
+test('ordinary Coverage retains its exact 8MiB cap instead of accepting the reported oversized response', async t => {
+  const mock = fixture(t)
+  assert.equal(EVALUATION_RESPONSE_LIMIT_BYTES, 8388608)
+  const pending = mock.transport({ service: 'firestore', method: 'GET',
+    path: `/emulator/v1/projects/${EVALUATION_PROJECT}:ruleCoverage` })
+  const rejected = assert.rejects(pending, (error: any) => {
+    assert.equal(error.code, 'evaluation/response-too-large')
+    assert.equal(error.diagnostic.receivedBytes, 8454093)
+    assert.equal(error.diagnostic.responseLimitBytes, 8388608)
+    assert.equal(error.diagnostic.step, 'firestore-coverage')
+    return true
+  })
+  const incoming = mock.response()
+  incoming.emit('data', Buffer.alloc(8388608, ' '))
+  incoming.emit('data', Buffer.alloc(65485, ' '))
+  await rejected
+  assert.equal(mock.calls[0].outgoing.destroyCount, 1)
+})
+
+test('a bounded Firestore probe accepts only a complete 404 NOT_FOUND JSON response within 64KiB', async t => {
+  const mock = fixture(t)
+  assert.equal(EVALUATION_IDENTITY_RESPONSE_LIMIT_BYTES, 65536)
+  const json = Buffer.from(JSON.stringify(missingProbe))
+  const pending = mock.transport(probe)
+  const incoming = mock.response(undefined, 404)
+  incoming.emit('data', json.subarray(0, 7))
+  incoming.emit('data', json.subarray(7))
+  incoming.emit('data', Buffer.alloc(65536 - json.length, ' '))
+  incoming.complete = true; incoming.emit('end'); incoming.emit('close')
+  assert.deepEqual(await pending, missingProbe)
+  const event = mock.events.at(-1)
+  assert.equal(event.event, 'request-complete')
+  assert.equal(event.status, 404)
+  assert.equal(event.responseLimitBytes, 65536)
+  assert.equal(event.timeoutMs, 3000)
+  assert.equal(event.receivedBytes, 65536)
+  assert.equal(event.step, 'firestore-identity')
+  assert.equal(event.endpoint, `http://127.0.0.1:8081${probeBase}{probe}`)
+  assert.equal(JSON.stringify(mock.events).includes('a'.repeat(32)), false)
+  assert.equal(JSON.stringify(mock.events).includes(missingProbe.error.message), false)
+})
+
+test('oversized probes stop at their independent small cap and cannot produce a later successful event', async t => {
+  const mock = fixture(t)
+  const pending = mock.transport(probe)
+  const rejected = assert.rejects(pending, (error: any) => {
+    assert.equal(error.code, 'evaluation/response-too-large')
+    assert.equal(error.diagnostic.responseLimitBytes, 65536)
+    assert.equal(error.diagnostic.receivedBytes, 65537)
+    assert.equal(error.diagnostic.step, 'firestore-identity')
+    return true
+  })
+  const incoming = mock.response(undefined, 404)
+  incoming.emit('data', Buffer.alloc(65537, ' '))
+  await rejected
+  incoming.complete = true; incoming.emit('end'); incoming.emit('close')
+  t.mock.timers.tick(10000)
+  assert.deepEqual(mock.events.map(event => event.event), ['request-start', 'request-failed'])
+})
+
+test('invalid probe JSON, wrong error envelopes, redirects and unexpected document success all fail closed', async t => {
+  const mock = fixture(t)
+  const cases: [number, string, string][] = [
+    [404, '<html>not found</html>', 'evaluation/invalid-emulator-response'],
+    [404, '', 'evaluation/firestore-emulator-not-identified'],
+    ...[null, [], {}, { error: null }, { error: [] },
+      { error: { ...missingProbe.error, code: '404' } },
+      { error: { ...missingProbe.error, status: 'PERMISSION_DENIED' } },
+      { error: { ...missingProbe.error, message: 'Document not found.' } },
+      missingForPath(probe.path.replace(EVALUATION_PROJECT, 'wrong-project')),
+      missingForPath(probeBase + 'b'.repeat(32)),
+      { error: { ...missingProbe.error, message: '' } },
+      { error: { ...missingProbe.error, message: 'x'.repeat(2049) } },
+      { ...missingProbe, document: { fields: 'private' } },
+    ].map(value => [404, JSON.stringify(value), 'evaluation/firestore-emulator-not-identified'] as [number, string, string]),
+    [200, JSON.stringify(missingProbe), 'evaluation/emulator-http-error'],
+    [200, JSON.stringify({ name: 'private', fields: {} }), 'evaluation/emulator-http-error'],
+    [302, '{}', 'evaluation/emulator-http-error'],
+    [500, JSON.stringify(missingProbe), 'evaluation/emulator-http-error'],
+  ]
+  for (const [status, raw, code] of cases) {
+    const pending = mock.transport(probe)
+    const rejected = assert.rejects(pending, (error: any) => {
+      assert.equal(error.code, code)
+      if (raw) assert.equal(JSON.stringify(error).includes(raw), false)
+      return true
+    })
+    const incoming = mock.response(undefined, status)
+    incoming.emit('data', Buffer.from(raw))
+    incoming.complete = true; incoming.emit('end'); incoming.emit('close')
+    await rejected
+  }
+})
+
+test('probe scope rejects foreign projects, users, arbitrary IDs, query strings, request bodies and every mutation', async t => {
+  const mock = fixture(t)
+  for (const request of [
+    { ...probe, path: probe.path.replace(EVALUATION_PROJECT, 'real-project') },
+    { ...probe, path: `/v1/${database}/documents/users/${EVALUATION_UID}/tasks/A01` },
+    { ...probe, path: probeBase + '../users' },
+    { ...probe, path: probeBase + 'short' },
+    { ...probe, path: probe.path + '?mask.fieldPaths=secret' },
+    { ...probe, path: probe.path + '/nested' },
+    { ...probe, method: 'HEAD' }, { ...probe, method: 'DELETE' },
+    { ...probe, method: 'POST' }, { ...probe, body: {} },
+  ]) await assert.rejects(mock.transport(request), { code: 'evaluation/out-of-scope-request' })
+  assert.equal(mock.calls.length, 0)
+  assert.equal(mock.events.length, 0)
+})
+
+test('bounded identity policy performs a fresh Hub and random read-only probe for larger scenario safety checks without Coverage', async () => {
+  const requests: { service: string; method: string; path: string }[] = []
+  const transport = async (request: { service: string; method: string; path: string }) => {
+    requests.push(request)
+    if (request.service === 'auth' && request.path === '/') return { authEmulator: { ready: true, apiSpec: '/emulator/openapi.json' } }
+    if (request.service === 'auth') return { signIn: { allowDuplicateEmails: false }, emailPrivacyConfig: { enableImprovedEmailPrivacy: true } }
+    if (request.service === 'hub') return {
+      auth: { name: 'auth', host: '127.0.0.1', port: 9099 },
+      firestore: { name: 'firestore', host: '127.0.0.1', port: 8081 },
+    }
+    assert.ok(new RegExp(`^${probeBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[a-f0-9]{32}$`).test(request.path))
+    return missingForPath(request.path)
+  }
+  const client = createEvaluationClient({ transport, firestoreIdentity: 'bounded-document' })
+  // These are isolated preflight repetitions, not measured Firestore operations.
+  for (const _size of [100, 500]) for (let repetition = 0; repetition < 10; repetition++) await client.checkEmulators()
+  assert.equal(requests.length, 80)
+  assert.equal(requests.some(request => request.path.includes('ruleCoverage')), false)
+  assert.equal(requests.some(request => request.method !== 'GET' || request.path.includes('/users/')), false)
+  const probes = requests.filter(request => request.service === 'firestore')
+  assert.equal(new Set(probes.map(request => request.path)).size, 20)
+  for (let index = 0; index < requests.length; index += 4) {
+    assert.deepEqual(requests.slice(index, index + 4).map(request => request.service), ['auth', 'auth', 'hub', 'firestore'])
+  }
+})
+
+test('bounded identity requires positive Hub registration before any Firestore probe and rejects invalid policy values', async () => {
+  let firestoreCalls = 0
+  const transport = async ({ service, path }: { service: string; path: string }) => {
+    if (service === 'auth' && path === '/') return { authEmulator: { ready: true, apiSpec: '/emulator/openapi.json' } }
+    if (service === 'auth') return { signIn: { allowDuplicateEmails: false }, emailPrivacyConfig: { enableImprovedEmailPrivacy: true } }
+    if (service === 'hub') return { auth: { name: 'auth', host: '127.0.0.1', port: 9099 },
+      firestore: { name: 'firestore', host: 'firestore.googleapis.com', port: 443 } }
+    firestoreCalls++; return missingProbe
+  }
+  await assert.rejects(createEvaluationClient({ transport, firestoreIdentity: 'bounded-document' }).checkEmulators(),
+    { code: 'evaluation/emulator-registry-mismatch' })
+  assert.equal(firestoreCalls, 0)
+  for (const policy of ['skip', 'head', '', null, false, {}]) {
+    assert.throws(() => createEvaluationClient({ transport, firestoreIdentity: policy as any }), { code: 'evaluation/invalid-identity-policy' })
+  }
 })
