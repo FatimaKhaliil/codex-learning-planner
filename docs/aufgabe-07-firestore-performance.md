@@ -8,6 +8,8 @@ Dieser Abschnitt beschreibt die ursprüngliche Vorbereitung. Der später von der
 
 **Aktueller Benchmark-Stand:** Die Korrektur vom 09.12.2026 unter „Coverage-Response-Limit: Fortsetzung nach Unterbrechung“ ersetzt die wiederholten Coverage-Downloads durch eine begrenzte kombinierte Identitätsprüfung. Die vorherigen Abschnitte und Testergebnisse bleiben als Entwicklungshistorie erhalten; insbesondere beschreibt das dort genannte Coverage-Budget nicht mehr die aktuelle Benchmark-Policy.
 
+Der nachfolgende [D0-Nachtrag im Setup-Dokument](aufgabe-07-setup.md#d0-emulatorprüfung-auf-gemeinsame-begrenzte-identitätsprobe-umgestellt--09122026) stellt auch Seed, Reset und Verify auf diesen gemeinsamen Standard um. Die weiter unten historisch dokumentierte Einschränkung „D0 verwendet noch Coverage“ beschreibt den Stand vor dieser separaten Korrektur; Messdesign und ursprüngliche Run-Dateien bleiben unverändert.
+
 - Repository: `FatimaKhaliil/codex-learning-planner`.
 - Bestehender Remote-Branch: `eval/aufgabe-07-security-codequality-2026-12-08`; nach sauberem Start lokal von `FETCH_HEAD` bereitgestellt.
 - Ausgangscommit: `b5b406508209876640caa6ae1fbdb7ea87d5f526`.

@@ -16,6 +16,7 @@ const uid = EVALUATION_UID
 const authBase = `/identitytoolkit.googleapis.com/v1/projects/${project}/accounts`
 const db = `projects/${project}/databases/(default)`
 const collection = `${db}/documents/users/${uid}/tasks`
+const probeBase = `/v1/${db}/documents/evaluation-preflight-probes/`
 const date = '2026-12-30'
 const account = () => ({ schemaVersion: 1, projectId: project, uid,
   email: EVALUATION_EMAIL, password: randomBytes(32).toString('base64url') })
@@ -36,7 +37,8 @@ function isolatedTransport() {
   const requests: Request[] = []
   const documents = new Map<string, any>()
   const users: User[] = []
-  const state = { firestoreReady: true, authReady: true, coverageError: false,
+  const state = { firestoreReady: true, authReady: true,
+    identityResponse: null as null | ((resource: string) => unknown),
     registryReady: true, duplicateEmails: false, failAfterWrites: Infinity, pageSize: Infinity, writes: 0 }
   const isWrite = (request: Request) => request.method === 'DELETE' ||
     (request.method === 'POST' && !request.path.endsWith(':lookup'))
@@ -51,9 +53,16 @@ function isolatedTransport() {
       auth: { name: 'auth', host: '127.0.0.1', port: 9099 },
       firestore: { name: 'firestore', host: '127.0.0.1', port: state.registryReady ? 8081 : 80 },
     }
-    if (request.path.endsWith(':ruleCoverage')) {
+    assert.equal(request.path.includes('ruleCoverage'), false, 'D0 must not download historical Coverage reports')
+    if (request.path.startsWith(probeBase)) {
+      assert.equal(request.service, 'firestore')
+      assert.equal(request.method, 'GET')
+      assert.equal(request.body, undefined)
+      assert.match(request.path.slice(probeBase.length), /^[a-f0-9]{32}$/)
       if (!state.firestoreReady || state.writes >= state.failAfterWrites) throw new EvaluationSetupError('evaluation/emulator-unavailable')
-      return state.coverageError ? { error: { message: 'not an emulator' } } : {}
+      const resource = request.path.slice(4)
+      return state.identityResponse ? state.identityResponse(resource)
+        : { error: { code: 404, status: 'NOT_FOUND', message: `Document (${resource}) not found.` } }
     }
     if (request.path === `${authBase}:lookup`) return { kind: 'identitytoolkit#GetAccountInfoResponse',
       ...(users.length ? { users: structuredClone(users).map(user => ({
@@ -142,12 +151,19 @@ test('isolated seed creates exactly the scoped account and D0 with a fresh safet
   for (let index = 0; index < mock.requests.length; index++) {
     if (!mock.isWrite(mock.requests[index])) continue
     const preceding = mock.requests.slice(index - 5, index)
-    assert.deepEqual(preceding.map(request => [request.service, request.method, request.path]), [
+    assert.deepEqual(preceding.slice(0, 3).map(request => [request.service, request.method, request.path]), [
       ['auth', 'GET', '/'], ['auth', 'GET', `/emulator/v1/projects/${project}/config`],
-      ['firestore', 'GET', `/emulator/v1/projects/${project}:ruleCoverage`],
-      ['hub', 'GET', '/emulators'], ['auth', 'POST', `${authBase}:lookup`],
+      ['hub', 'GET', '/emulators'],
     ])
+    assert.equal(preceding[3].service, 'firestore')
+    assert.equal(preceding[3].method, 'GET')
+    assert.equal(preceding[3].path.startsWith(probeBase), true)
+    assert.match(preceding[3].path.slice(probeBase.length), /^[a-f0-9]{32}$/)
+    assert.deepEqual([preceding[4].service, preceding[4].method, preceding[4].path], ['auth', 'POST', `${authBase}:lookup`])
   }
+  const probes = mock.requests.filter(request => request.path.startsWith(probeBase))
+  assert.equal(new Set(probes.map(request => request.path)).size, probes.length, 'every preflight uses a fresh probe')
+  assert.equal(mock.requests.some(request => request.path.includes('ruleCoverage')), false)
   assert.equal(mock.requests.some(request => request.path.includes('signIn')), false)
 })
 
@@ -165,6 +181,7 @@ test('isolated reset removes extra tasks only from the fixed account, restores f
   assert.equal(Object.hasOwn(mock.users[0], 'displayName'), false)
   assert.equal(mock.requests.filter(request => request.method === 'DELETE').length, 6)
   assert.ok(mock.requests.filter(request => request.method === 'DELETE').every(request => request.path.startsWith(`/v1/${collection}/`)))
+  assert.equal(mock.requests.some(request => request.path.includes('ruleCoverage')), false)
 })
 
 test('verify and a repeated valid seed are read-only; a changed seed is not silently overwritten', async () => {
@@ -176,16 +193,18 @@ test('verify and a repeated valid seed are read-only; a changed seed is not sile
   await client.verify(date, credentials)
   await client.restore('seed', credentials, date)
   assert.equal(mock.requests.some(mock.isWrite), false)
+  assert.equal(mock.requests.some(request => request.path.includes('ruleCoverage')), false)
+  assert.ok(mock.requests.some(request => request.path.startsWith(probeBase)))
   mock.documents.get(`${collection}/A01`).fields.title.stringValue = 'Changed'
   await assert.rejects(client.restore('seed', credentials, date), { code: 'evaluation/baseline-task-mismatch' })
   assert.equal(mock.requests.some(mock.isWrite), false)
 })
 
 test('Firestore absence, failed emulator identification and collisions block before any Auth write', async () => {
-  for (const variation of ['firestore-unavailable', 'coverage-error', 'auth-not-ready', 'registry-mismatch', 'duplicate-emails', 'different-uid', 'different-email', 'two-users']) {
+  for (const variation of ['firestore-unavailable', 'identity-error', 'auth-not-ready', 'registry-mismatch', 'duplicate-emails', 'different-uid', 'different-email', 'two-users']) {
     const mock = isolatedTransport()
     if (variation === 'firestore-unavailable') mock.state.firestoreReady = false
-    if (variation === 'coverage-error') mock.state.coverageError = true
+    if (variation === 'identity-error') mock.state.identityResponse = () => ({ error: { message: 'not an emulator' } })
     if (variation === 'auth-not-ready') mock.state.authReady = false
     if (variation === 'registry-mismatch') mock.state.registryReady = false
     if (variation === 'duplicate-emails') mock.state.duplicateEmails = true
@@ -195,6 +214,55 @@ test('Firestore absence, failed emulator identification and collisions block bef
     const client = createEvaluationClient({ transport: mock.transport })
     await assert.rejects(client.restore('seed', mock.credentials, date), error => error instanceof EvaluationSetupError)
     assert.equal(mock.requests.some(mock.isWrite), false, variation)
+  }
+})
+
+test('all D0 operations reject unbound or malformed identity replies before accessing account data or writing', async () => {
+  const invalidReplies: ((resource: string) => unknown)[] = [
+    () => null,
+    () => [],
+    () => ({}),
+    () => ({ error: { code: 404, status: 'NOT_FOUND', message: 'A generic missing document.' } }),
+    resource => ({ error: { code: 404, status: 'NOT_FOUND', message: resource.replace(project, 'foreign-project') } }),
+    resource => ({ error: { code: 404, status: 'NOT_FOUND', message: resource.slice(0, -1) + (resource.endsWith('0') ? '1' : '0') } }),
+    resource => ({ error: { code: '404', status: 'NOT_FOUND', message: resource } }),
+    resource => ({ error: { code: 404, status: 'PERMISSION_DENIED', message: resource } }),
+    resource => ({ error: { code: 404, status: 'NOT_FOUND', message: resource }, fields: { unexpected: true } }),
+  ]
+  for (const operation of ['seed', 'reset', 'verify'] as const) {
+    for (const reply of invalidReplies) {
+      const mock = isolatedTransport()
+      if (operation !== 'seed') {
+        mock.users.push({ localId: uid, email: EVALUATION_EMAIL })
+        for (const task of createBaseline(date)) {
+          const document = remoteTask(task)
+          mock.documents.set(document.name, document)
+        }
+      }
+      const before = structuredClone({ users: mock.users, documents: [...mock.documents] })
+      mock.state.identityResponse = reply
+      const client = createEvaluationClient({ transport: mock.transport })
+      const action = operation === 'verify' ? client.verify(date, mock.credentials)
+        : client.restore(operation, mock.credentials, date)
+      await assert.rejects(action, { code: 'evaluation/firestore-emulator-not-identified' })
+      assert.equal(mock.requests.some(mock.isWrite), false)
+      assert.equal(mock.requests.some(request => request.path.endsWith(':lookup')), false)
+      assert.deepEqual({ users: mock.users, documents: [...mock.documents] }, before)
+      assert.equal(mock.requests.some(request => request.path.includes('ruleCoverage')), false)
+    }
+  }
+})
+
+test('seed, reset and verify all stop at a mismatched Hub before sending a Firestore probe', async () => {
+  for (const operation of ['seed', 'reset', 'verify'] as const) {
+    const mock = isolatedTransport()
+    mock.state.registryReady = false
+    const client = createEvaluationClient({ transport: mock.transport })
+    const action = operation === 'verify' ? client.verify(date, mock.credentials)
+      : client.restore(operation, mock.credentials, date)
+    await assert.rejects(action, { code: 'evaluation/emulator-registry-mismatch' })
+    assert.deepEqual(mock.requests.map(request => request.service), ['auth', 'auth', 'hub'])
+    assert.equal(mock.requests.some(mock.isWrite), false)
   }
 })
 
@@ -214,6 +282,8 @@ test('existing account credentials are checked without login and mismatches neve
     })
   }
   assert.equal(mock.requests.some(mock.isWrite), false)
+  assert.ok(mock.requests.some(request => request.path.startsWith(probeBase)))
+  assert.equal(mock.requests.some(request => request.path.includes('ruleCoverage')), false)
   mock.users[0].passwordHash = 'future-unknown-hash-format'
   await assert.rejects(client.verify(date, mock.credentials), { code: 'evaluation/local-account-password-mismatch' })
   mock.users[0].salt = ''

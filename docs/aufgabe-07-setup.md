@@ -4,6 +4,8 @@
 
 Dieses Dokument beschreibt die Vorbereitung der späteren analytischen Evaluation. **Es wurden keine Cognitive-Walkthrough-, Nielsen- oder Accessibility-Bewertungen durchgeführt.** Setup-Prüfungen sind keine Usability-Ergebnisse. Der [Evaluationsplan](aufgabe-07-evaluationsplan.md) und die leere [Ergebnisvorlage](aufgabe-07-ergebnisse-vorlage.csv) bleiben unverändert.
 
+**Aktueller technischer Prüfstand vom 09.12.2026:** Auch `evaluation:seed`, `evaluation:reset` und `evaluation:verify` verwenden jetzt standardmäßig die begrenzte Firestore-Identitätsprüfung statt Coverage. Maßgeblich ist der Nachtrag „D0-Emulatorprüfung auf gemeinsame begrenzte Identitätsprobe umgestellt“ am Dokumentende. Frühere Coverage-Diagnosen bleiben historische Nachweise. Für die reine Nachprüfung bestehender D0-Daten ausschließlich `evaluation:verify` ohne neues Datum verwenden; die früheren Seed-/Reset-Beispiele sind schreibende Einrichtungsabläufe.
+
 - Repository: `FatimaKhaliil/codex-learning-planner`.
 - Bestätigter Ausgangscommit: `e8f506cb450b83182f41fdcbb4ed8dacd737ae94` (Merge von PR #7).
 - Branch: `eval/aufgabe-07-setup`, direkt von diesem Commit erstellt; Arbeitsbaum zuvor sauber.
@@ -304,3 +306,85 @@ npm.cmd run evaluation:verify -- --diagnose
 ```
 
 Das ist eine technische Setup-Verifikation, noch kein Evaluationsdurchlauf. **Separat gemessene Nachbesserungsinteraktion:** 09.11.2026, 10:01:40 UTC / 11:01:40 Europe/Berlin bis 10:14:41 UTC / 11:14:41 Europe/Berlin: **13 Minuten 1 Sekunden** einschließlich Analyse, Toollaufzeiten, Implementierung, Tests und Dokumentationsprüfung. Die abschließende Zeiteintragung und Git-/PR-Veröffentlichung erfolgen anschließend. Die bisherigen Messintervalle bleiben unverändert.
+
+## D0-Emulatorprüfung auf gemeinsame begrenzte Identitätsprobe umgestellt – 09.12.2026
+
+### Anlass, Ausgangsstand und Ursache
+
+Ausgangscommit: `cf2886dc81b48b00f48eca11f38d8a361d27d1d8`, bestehender Branch `eval/aufgabe-07-security-codequality-2026-12-08`; der Arbeitsbaum war zu Beginn sauber. Anlass ist erneut der konkrete manuelle Windows-Hinweis der Entwicklerin, keine automatisch durchgeführte Usability-Evaluation.
+
+Die Entwicklerin berichtete für `npm.cmd run evaluation:verify -- --diagnose`: Auth Ready HTTP 200 in 26 ms und Auth Config HTTP 200 in 8 ms; danach Coverage-Timeout in `waiting-headers` nach 3012 ms bei einer Frist von 3000 ms und null empfangenen Bytes. Der korrigierte Benchmark-Preflight war dagegen laut Bericht erfolgreich: Auth Ready 29 ms, Auth Config 7 ms, Hub 6 ms und die erwartete HTTP-404-Protokollantwort in 33 ms mit 205 Bytes. Diese Werte wurden **lokal unter Windows beobachtet und von der Entwicklerin mitgeteilt**, nicht in dieser Cloud neu gemessen. Der positive Benchmark-Preflight ist noch kein erfolgreicher D0-End-to-End-Nachweis.
+
+Die Ursache der unterschiedlichen Werkzeugpfade ist im Code belegt: `scripts/evaluation-data.mjs` erzeugt für alle drei Modi denselben `createEvaluationClient({ onDiagnostic })` ohne explizite Identitätspolicy. Nur der Benchmark wählte bisher ausdrücklich `bounded-document`; der gemeinsame Default blieb `coverage`. Damit nutzte auch das rein lesende Verify weiterhin den wachsenden Diagnosebericht. Der neue Windows-Befund identifiziert den aktuellen Timeout genau an diesem Bericht; die interne Dauer seiner Erzeugung wurde hier nicht gemessen.
+
+### Minimale Korrektur und erhaltene Sicherheitsgrenzen
+
+Der gemeinsame Standard in `createEvaluationClient()` lautet jetzt **`bounded-document`**. Dadurch verwenden Seed, Reset, Verify und die bestehende Benchmark-Factory dieselbe bereits implementierte Prüflogik. Es gibt keine zweite Identitätsimplementierung und keine speziellen Ersatzpfade je CLI-Modus. Der CLI selbst, Konto-/Dateiformate und die Baseline-Definition bleiben unverändert.
+
+Die Prüfsequenz ist jetzt überall: Auth Ready auf `127.0.0.1:9099` → Demo-Auth-Konfiguration → positive Hub-Registrierung auf 4400 → ressourcengebundene Firestore-Probe auf 8081. Die Probe ist ein reiner GET außerhalb der Benutzer- und Taskpfade unter `evaluation-preflight-probes/<zufällige 128-Bit-Kennung>`. Sie verlangt HTTP 404, vollständiges gültiges `NOT_FOUND`-JSON und die exakte angefragte Ressource einschließlich frischer Kennung im begrenzten Fehlertext. Generische 404-Antworten, andere Ressourcen, falsche Statuscodes oder nicht passende Hub-Daten führen zum Abbruch. Die Probe wird nicht beschrieben.
+
+**Unverändert:** 64 KiB Antwortlimit und 3000 ms Gesamtfrist der Identitätsprobe; 8 MiB für andere bestehende HTTP-Antworten, deren bisherige Fristen sowie direkte IPv4-Loopback-Anfragen ohne Redirect-/Proxy-/Produktionsfallback. Keine Retry-Erhöhung oder Abschaltung einer Prüfung. Coverage bleibt nur als ausdrücklich gewählte Legacy-Diagnose im gemeinsamen Client/Transport verfügbar; keiner der regulären D0- oder Benchmarkaufrufe wählt diesen Pfad und es gibt keinen automatischen Coverage-Fallback.
+
+Der reine Owner-Protokollaufruf ist weiterhin kein Security-Rules-Test. Die übrigen Schutzmechanismen bleiben bestehen:
+
+- Exaktes Projekt `demo-learning-planner`, feste Ports, Demo-Konfiguration, keine `.env`-/Produktionskonfiguration aus der Shell oder `.env.local`.
+- Konto `eval07-d0`, exakte synthetische E-Mail, maximal ein Auth-Treffer, kein deaktiviertes oder kollidierendes Konto; Passwortbindung über den bekannten Emulator-Hash und `timingSafeEqual`.
+- Vor jeder Seed-/Reset-Mutation weiterhin Anfrage-Allowlist → frische Emulatorprüfung → erneute Konto-/Passwortbindung und erwarteter Existenzzustand. Globale Deletes, fremde UIDs und Dokumentpfade bleiben verboten.
+- Verify bleibt lesend: lokale Konto-/Manifestprüfung → Emulatorprüfung → passwortgebundener Auth-Lookup → vollständig paginierte eigene Taskliste → unveränderte Baselineprüfung. Eine falsche Passwortbindung verhindert bereits den anschließenden Taskread.
+- Die fünf definierten Aufgaben, IDs A01–A05, Statusverteilung, Datum aus dem Originalmanifest, Feldvalidierung und Evaluationsdesign bleiben unverändert. Diagnoseausgaben enthalten keine Zugangsdaten, Hashes, Tokens, Antwortinhalte oder tatsächlichen Probe-IDs.
+
+Ein späterer Fehler in einem schreibenden Seed-/Reset-Ablauf kann zuvor legitim angelegte lokale Kontodateien oder bereits bestätigte Emulatorwrites zurücklassen. Die Korrektur verspricht keinen generellen Rollback und verändert diese vorhandene Semantik nicht. Die reguläre Verify-Ausführung legt dagegen weder Konto- noch Manifestdateien an und verändert keine Aufgaben.
+
+### Tatsächlich ausgeführte Prüfungen
+
+| Prüfung | Ergebnis | Nachweisgrenze |
+| --- | --- | --- |
+| `npm test` | **140/140 bestanden**, keine Fehler/Skips | Gesamte vorhandene Unit-/Konfigurationssuite einschließlich Benchmark-, Auth-, Aufgaben-, Kalender- und D0-Regressionen; keine echte Firebase-Integration |
+| `tests/evaluation-data.test.ts` und `tests/evaluation-transport.test.ts` gezielt | **45/45 bestanden** | 16 D0- und 29 Transportfälle einschließlich Untertests, ausschließlich isolierte Test-Doubles/virtuelle Timer |
+| `npm run typecheck` | Exit 0 | Anwendungstypprüfung; Anwendung nicht geändert |
+| `tsc --project tsconfig.firestore-benchmark.json --noEmit` | Exit 0 | Benchmark und gemeinsam importierte Setup-Schnittstelle |
+| Zusätzlicher direkter strenger TypeScript-Check beider D0-/Transporttestdateien | Exit 0 nach Typpräzisierung der Fixture | Die Dateien liegen außerhalb des Benchmark-tsconfig; keine Produktionsänderung zur Fehlerunterdrückung |
+| `node --check scripts/evaluation-data-core.mjs`, `node --check scripts/evaluation-data.mjs`, `git diff --check` | Erfolgreich | Syntax und Patchprüfung, keine Netzwerkausführung |
+
+Die D0-Fixture verbietet jetzt jeden Coverage-Request. Positive Seed-/Reset-/Verify-Prüfungen verwenden die gemeinsame Defaultpolicy; jede Mutation verlangt erneut Hub, frische Probe und Kontobindung. Neue Negativmatrizen prüfen alle drei Modi mit ungültigen Antwortobjekten, generischen oder falsch gebundenen Ressourcen/Nonces, falschen Codes/Statuswerten und Hub-Abweichungen vor Kontozugriffen oder Writes. Die bisherigen Passwort-, Kollisions-, Fremdpfad-, Paginierungs- und Baselineprüfungen bleiben erhalten.
+
+Zwei zusätzliche zusammengesetzte Tests führen den echten D0-Client mit dem echten Transportadapter und einem **gedoppelten `http.request`** aus: einmal bis zum vollständigen erfolgreichen Baseline-Verify, einmal bis zur Ablehnung eines falschen Passwort-Hashes nach erfolgreicher Identitätsprobe. Sie kontrollieren feste Loopback-Ziele, keine Coverage-Abfrage, ausschließlich lesende Requests einschließlich Auth-Lookup und geheimnisfreie Diagnosen. Es werden weder Sockets geöffnet noch echte Firebase-Emulatoren verwendet. Das ist keine Auth-/Firestore-SDK-Integration.
+
+Der zusätzliche direkte TypeScript-Check fand zunächst `TS7053` bei einem bereits vorhandenen Testzugriff auf die Porttabelle mit einem zu breit abgeleiteten `string`. Literaltypen über `as const` präzisieren die festen Test-Requests; die Laufzeitlogik bleibt gleich. Nach der Korrektur bestanden die direkten Typ- und Syntaxprüfungen. Die frühere Benchmark-/Coverage-Korrektur und ihre Zeitangaben werden dadurch nicht umgeschrieben.
+
+### Windows PowerShell: vorhandene D0 unverändert verifizieren
+
+Den Korrekturcommit auf dem bestehenden Branch übernehmen und die bereits laufenden Demo-Emulatoren mit Auth 9099, Firestore 8081 und Hub 4400 weiterverwenden. Keine Kontodateien löschen, kein neues Datum setzen, keinen Seed/Reset und keinen Emulatorreset zur Nachprüfung ausführen.
+
+```powershell
+Set-Location C:\Projekte\codex-learning-planner
+git branch --show-current
+npm.cmd run typecheck
+if ($LASTEXITCODE -ne 0) { throw "TypeScript-Prüfung fehlgeschlagen." }
+npm.cmd run evaluation:verify -- --diagnose
+if ($LASTEXITCODE -ne 0) { throw "D0-Verifikation fehlgeschlagen; sichere Diagnose prüfen." }
+```
+
+Zusätzlich kann vor und nach **demselben** Verify-Aufruf die Unverändertheit der lokalen Dateien geprüft werden; nur Hashes vergleichen, keine Inhalte ausgeben:
+
+```powershell
+$d0Files = @('.evaluation/account.json', '.evaluation/baseline.json')
+$d0Before = Get-FileHash -LiteralPath $d0Files -Algorithm SHA256 -ErrorAction Stop
+npm.cmd run evaluation:verify -- --diagnose
+$d0VerifyExitCode = $LASTEXITCODE
+$d0After = Get-FileHash -LiteralPath $d0Files -Algorithm SHA256 -ErrorAction Stop
+$d0Difference = Compare-Object -ReferenceObject $d0Before -DifferenceObject $d0After -Property Path, Hash
+if ($d0Difference) { throw "Lokale D0-Dateien wurden verändert; Ergebnis untersuchen." }
+if ($d0VerifyExitCode -ne 0) { throw "D0-Verifikation fehlgeschlagen; Diagnose sichern." }
+Write-Host 'D0 verifiziert; lokale Konto- und Manifestdateien unverändert.'
+```
+
+Erwartet werden `auth-ready`, `auth-config`, `emulator-registry`, `firestore-identity` mit absichtlich HTTP 404, danach `account-lookup` und `tasks-list`; **kein `firestore-coverage`**. Der erfolgreiche Abschluss meldet `mode: verify`, die Zähler 5/3/1/1/4 und `environment: local-emulator-admin-read-only`. Das Datum stammt aus der bestehenden Baseline. Bei nicht passender Baseline, fehlenden lokalen Dateien oder falschem Kennwort abbrechen und die Ursache prüfen; Verify repariert nichts automatisch. Der Hashvergleich schützt die lokalen Dateien als Nachweis, er ist kein vollständiger serverseitiger Zustandsvergleich.
+
+### Dateien und verbleibende Einschränkungen
+
+Geändert werden nur der gemeinsame Default samt Kommentaren in `scripts/evaluation-data-core.mjs`, die beiden genannten Testdateien, dieser Nachtrag und ein Verweis im Benchmark-Dokument. `scripts/evaluation-data.mjs` benötigt keine Sonderlogik. Anwendungscode, Firebase-Regeln, Projektkonfiguration, Paket-/Lockfile, D0-/Reliability-Dateien, ursprüngliche Messdaten und die 19 manuellen Prüfungen bleiben unverändert.
+
+In dieser Cloud wurde kein gültiger Seed/Reset/Verify gegen bestehende Daten ausgeführt, keine Emulatorinstanz gestartet und keine Performance-Messreihe wiederholt. Der Firestore-Port 8081 ist für Cloud-Systemdienste reserviert. Die echte D0-End-to-End-Verifikation dieser Korrektur unter Windows ist deshalb weiterhin offen; der berichtete erfolgreiche Benchmark-Preflight bestätigt nur den bereits vorhandenen Identitätspfad auf diesem Rechner. Die lokale Prüfung setzt weiterhin vertrauenswürdige Emulatorprozesse voraus und attestiert keinen kompromittierten Rechner. Kein produktiver Firebase-Zugriff, Merge oder Deployment.
+
+**Separat gemessene D0-Nachbesserungsphase:** 09.12.2026, 20:29:58–20:36:08 UTC / 21:29:58–21:36:08 Europe/Berlin, somit **6 Minuten 10 Sekunden (370 Sekunden)** bis zum dokumentierten Abschlussprüfungsanker. Erfasst wird verstrichene Interaktionszeit einschließlich Analyse, Umsetzung, Dokumentation, Tests, Review und Toolwartezeiten; parallele Agentenzeiten werden nicht addiert. Zeiteintragung, Git-Veröffentlichung und letzte Abschlusskontrollen nach diesem Anker werden im Abschlussbericht zusätzlich abgegrenzt. Frühere Vorbereitungs-, Unterbrechungs- und Korrekturzeiten bleiben unverändert und werden dieser neuen D0-Interaktion nicht zugerechnet.

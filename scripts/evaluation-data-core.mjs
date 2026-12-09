@@ -197,7 +197,7 @@ function diagnosticTarget({ service, method, path }) {
 /** @param {{onDiagnostic?: (event: Record<string, unknown>) => void, coverageTimeoutMs?: number}} [options] */
 export function createLoopbackTransport({ onDiagnostic, coverageTimeoutMs = EVALUATION_REQUEST_TIMEOUT_MS } = {}) {
   // Only the read-only Coverage endpoint may use a bounded alternate budget.
-  // Existing D0 callers retain the original 3000ms default for every request.
+  // Coverage is an explicit legacy diagnostic, never the default identity probe.
   requireValue(Number.isInteger(coverageTimeoutMs) && coverageTimeoutMs >= EVALUATION_REQUEST_TIMEOUT_MS &&
     coverageTimeoutMs <= EVALUATION_COVERAGE_TIMEOUT_MAX_MS, 'evaluation/invalid-timeout-policy')
   let sequence = 0
@@ -304,7 +304,7 @@ export function verifyBaseline(tasks, displayName, date) {
 /**
  * @param {{transport?: (request: {service: string, method: string, path: string, body?: unknown}) => Promise<unknown>, onDiagnostic?: (event: Record<string, unknown>) => void, firestoreIdentity?: 'coverage' | 'bounded-document'}} [options]
  */
-export function createEvaluationClient({ transport, onDiagnostic, firestoreIdentity = 'coverage' } = {}) {
+export function createEvaluationClient({ transport, onDiagnostic, firestoreIdentity = 'bounded-document' } = {}) {
   requireValue(firestoreIdentity === 'coverage' || firestoreIdentity === 'bounded-document', 'evaluation/invalid-identity-policy')
   const send = transport ?? createLoopbackTransport({ onDiagnostic })
   const request = async value => { assertRequestScope(value); return send(value) }
@@ -333,7 +333,7 @@ export function createEvaluationClient({ transport, onDiagnostic, firestoreIdent
       const coverage = await request({ service: 'firestore', method: 'GET', path: coveragePath })
       requireValue(coverage && typeof coverage === 'object' && !Array.isArray(coverage) &&
         !Object.hasOwn(coverage, 'error'), 'evaluation/firestore-emulator-not-identified')
-      // Preserve the existing D0 default and the accompanying registry check.
+      // Explicit legacy diagnostics still require the accompanying registry check.
       await checkRegistry()
     }
     // Fixed project paths and the positive emulator-only Hub registry constrain

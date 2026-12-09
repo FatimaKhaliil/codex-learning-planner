@@ -8,7 +8,7 @@ import {
   EVALUATION_PROJECT, EVALUATION_REQUEST_TIMEOUT_MS, EVALUATION_UID,
   EVALUATION_COVERAGE_TIMEOUT_MAX_MS,
   EVALUATION_IDENTITY_RESPONSE_LIMIT_BYTES, EVALUATION_RESPONSE_LIMIT_BYTES,
-  EvaluationSetupError,
+  EvaluationSetupError, createBaseline,
 } from '../scripts/evaluation-data-core.mjs'
 
 // Deterministic transport doubles and virtual timers only. No sockets, Firebase
@@ -16,7 +16,7 @@ import {
 const authBase = `/identitytoolkit.googleapis.com/v1/projects/${EVALUATION_PROJECT}/accounts`
 const database = `projects/${EVALUATION_PROJECT}/databases/(default)`
 const collection = `${database}/documents/users/${EVALUATION_UID}/tasks`
-const ready = { service: 'auth', method: 'GET', path: '/' }
+const ready = { service: 'auth', method: 'GET', path: '/' } as const
 
 function fixture(t: TestContext, destroyError?: Error) {
   const calls: any[] = []
@@ -88,7 +88,7 @@ test('one 3000ms deadline bounds socket assignment, connection, headers and stal
 
 test('only an explicitly configured read-only Coverage request gets the bounded longer deadline', async t => {
   const coverage = { service: 'firestore', method: 'GET', path: `/emulator/v1/projects/${EVALUATION_PROJECT}:ruleCoverage` }
-  await t.test('D0 default Coverage remains 3000ms', async child => {
+  await t.test('explicit legacy Coverage retains its 3000ms transport default', async child => {
     const mock = fixture(child)
     const pending = mock.transport(coverage)
     const rejected = assert.rejects(pending, (error: any) => {
@@ -100,7 +100,7 @@ test('only an explicitly configured read-only Coverage request gets the bounded 
     child.mock.timers.tick(3000)
     await rejected
   })
-  await t.test('benchmark Coverage may finish after 3000ms and is capped at 10000ms', async child => {
+  await t.test('explicit legacy Coverage may use a bounded alternate deadline of 10000ms', async child => {
     const mock = fixture(child)
     assert.equal(EVALUATION_COVERAGE_TIMEOUT_MAX_MS, 10000)
     const transport = createLoopbackTransport({ coverageTimeoutMs: 10000,
@@ -279,7 +279,7 @@ test('allowed request types retain fixed IPv4 endpoints and correlate safe opera
       body: { localId: EVALUATION_UID, deleteAttribute: ['DISPLAY_NAME'] }, step: 'account-clear-name' },
     { service: 'firestore', method: 'GET', path: `/emulator/v1/projects/${EVALUATION_PROJECT}:ruleCoverage`, step: 'firestore-coverage' },
     { service: 'hub', method: 'GET', path: '/emulators', step: 'emulator-registry' },
-  ]
+  ] as const
   for (const request of requests) {
     const pending = mock.transport(request)
     const options = mock.calls.at(-1).options
@@ -440,7 +440,7 @@ test('probe scope rejects foreign projects, users, arbitrary IDs, query strings,
   assert.equal(mock.events.length, 0)
 })
 
-test('bounded identity policy performs a fresh Hub and random read-only probe for larger scenario safety checks without Coverage', async () => {
+test('the shared default performs a fresh Hub and random read-only probe without Coverage', async () => {
   const requests: { service: string; method: string; path: string }[] = []
   const transport = async (request: { service: string; method: string; path: string }) => {
     requests.push(request)
@@ -453,7 +453,7 @@ test('bounded identity policy performs a fresh Hub and random read-only probe fo
     assert.ok(new RegExp(`^${probeBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[a-f0-9]{32}$`).test(request.path))
     return missingForPath(request.path)
   }
-  const client = createEvaluationClient({ transport, firestoreIdentity: 'bounded-document' })
+  const client = createEvaluationClient({ transport })
   // These are isolated preflight repetitions, not measured Firestore operations.
   for (const _size of [100, 500]) for (let repetition = 0; repetition < 10; repetition++) await client.checkEmulators()
   assert.equal(requests.length, 80)
@@ -475,10 +475,76 @@ test('bounded identity requires positive Hub registration before any Firestore p
       firestore: { name: 'firestore', host: 'firestore.googleapis.com', port: 443 } }
     firestoreCalls++; return missingProbe
   }
-  await assert.rejects(createEvaluationClient({ transport, firestoreIdentity: 'bounded-document' }).checkEmulators(),
+  await assert.rejects(createEvaluationClient({ transport }).checkEmulators(),
     { code: 'evaluation/emulator-registry-mismatch' })
   assert.equal(firestoreCalls, 0)
   for (const policy of ['skip', 'head', '', null, false, {}]) {
     assert.throws(() => createEvaluationClient({ transport, firestoreIdentity: policy as any }), { code: 'evaluation/invalid-identity-policy' })
   }
+})
+
+async function serveD0Verify(mock: ReturnType<typeof fixture>, passwordMatches: boolean) {
+  const date = '2026-11-09'
+  const password = 'synthetic_test_password_'.repeat(2)
+  const account = { schemaVersion: 1, projectId: EVALUATION_PROJECT, uid: EVALUATION_UID,
+    email: EVALUATION_EMAIL, password }
+  const client = createEvaluationClient({ onDiagnostic: (event: unknown) => mock.events.push(event) })
+  const pending = client.verify(date, account)
+  // Attach rejection handling before feeding the deliberately incorrect hash.
+  const result = pending.then(value => ({ value, error: null }), error => ({ value: null, error }))
+  const replies = [
+    { authEmulator: { ready: true, apiSpec: '/emulator/openapi.json' } },
+    { signIn: { allowDuplicateEmails: false }, emailPrivacyConfig: { enableImprovedEmailPrivacy: false } },
+    { auth: { name: 'auth', host: '127.0.0.1', port: 9099 },
+      firestore: { name: 'firestore', host: '127.0.0.1', port: 8081 } },
+    null,
+    { kind: 'identitytoolkit#GetAccountInfoResponse', users: [{ localId: EVALUATION_UID,
+      email: EVALUATION_EMAIL, salt: 'synthetic-salt',
+      passwordHash: `fakeHash:salt=synthetic-salt:password=${passwordMatches ? password : 'wrong-synthetic-password'}` }] },
+    { documents: createBaseline(date).map(({ id, ...task }) => ({ name: `${collection}/${id}`,
+      fields: { ...Object.fromEntries(Object.entries(task).map(([key, value]) => [key, { stringValue: value }])),
+        createdAt: { timestampValue: '2026-11-09T12:00:00Z' }, updatedAt: { timestampValue: '2026-11-09T12:00:00Z' } } })) },
+  ]
+  const count = passwordMatches ? 6 : 5
+  for (let index = 0; index < count; index++) {
+    for (let tick = 0; tick < 30 && mock.calls.length <= index; tick++) await Promise.resolve()
+    assert.equal(mock.calls.length, index + 1, 'each expected native request must be reached sequentially')
+    const call = mock.calls[index]
+    assert.equal(call.options.hostname, '127.0.0.1')
+    assert.equal(call.options.family, 4)
+    assert.equal(call.options.path.includes('ruleCoverage'), false)
+    if (index === 3) {
+      assert.match(call.options.path, /^\/v1\/projects\/demo-learning-planner\/databases\/\(default\)\/documents\/evaluation-preflight-probes\/[a-f0-9]{32}$/)
+      mock.finish(missingForPath(call.options.path), call, 404)
+    } else mock.finish(replies[index], call)
+  }
+  const outcome = await result
+  assert.equal(mock.calls.length, count)
+  for (const [index, call] of mock.calls.entries()) {
+    assert.equal(call.options.method, index === 4 ? 'POST' : 'GET')
+    if (index === 4) {
+      assert.equal(call.options.path, `${authBase}:lookup`)
+      assert.deepEqual(JSON.parse(call.outgoing.payload), { localId: [EVALUATION_UID], email: [EVALUATION_EMAIL] })
+    }
+  }
+  const diagnostics = JSON.stringify(mock.events)
+  assert.equal(diagnostics.includes(password), false)
+  assert.equal(diagnostics.includes('fakeHash'), false)
+  assert.equal(diagnostics.includes(EVALUATION_EMAIL), false)
+  return outcome
+}
+
+test('D0 verify with the actual default HTTP adapter reads the complete baseline without Coverage or writes', async t => {
+  // http.request is doubled: this composes the real D0 client and transport,
+  // but is neither a live socket test nor Firebase emulator integration.
+  const result = await serveD0Verify(fixture(t), true)
+  assert.equal(result.error, null)
+  assert.deepEqual(result.value, { total: 5, open: 3, inProgress: 1, done: 1, notDone: 4 })
+})
+
+test('D0 verify still rejects a password-binding mismatch after a successful default identity probe', async t => {
+  const result = await serveD0Verify(fixture(t), false)
+  assert.equal(result.value, null)
+  assert.ok(result.error instanceof EvaluationSetupError)
+  assert.equal(result.error.code, 'evaluation/local-account-password-mismatch')
 })
